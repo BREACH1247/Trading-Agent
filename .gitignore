@@ -1,0 +1,4 @@
+/.env
+*.db
+/agent
+.claude/

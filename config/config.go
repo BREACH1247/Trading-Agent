@@ -13,8 +13,6 @@ type Config struct {
 	FinnhubAPIKey    string
 	TelegramToken    string
 	TelegramChatID   int64
-	RedditClientID   string
-	RedditSecret     string
 	DBPath           string
 
 	MinEdge          float64
@@ -38,9 +36,7 @@ func Load() *Config {
 		FinnhubAPIKey:    os.Getenv("FINNHUB_API_KEY"),
 		TelegramToken:    os.Getenv("TELEGRAM_TOKEN"),
 		TelegramChatID:   chatID,
-		RedditClientID:   os.Getenv("REDDIT_CLIENT_ID"),
-		RedditSecret:     os.Getenv("REDDIT_SECRET"),
-		DBPath:           getEnvOrDefault("DB_PATH", "probo.db"),
+		DBPath:           getEnvOrDefault("DB_PATH", "alpaca.db"),
 		MinEdge:          getFloat("MIN_EDGE", 0.15),
 		MaxDrawdown:      getFloat("MAX_DRAWDOWN", 0.05),
 		MaxPositions:     getInt("MAX_POSITIONS", 5),
