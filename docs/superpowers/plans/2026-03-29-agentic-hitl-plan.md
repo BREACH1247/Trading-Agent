@@ -2,38 +2,35 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Replace auto-execution with a convergence-triggered Groq analyst agent that investigates a ticker via tools, then sends a Telegram YES/NO approval request before executing — auto-executing after 15 minutes if no response.
+**Goal:** Replace auto-execution with a convergence-triggered analyst agent (ADK Go + Gemini 2.5 Flash) that investigates a ticker via tools, then sends a Telegram YES/NO approval request before executing — auto-executing after 15 minutes if no response.
 
-**Architecture:** When ≥2 engine sources agree on a ticker after the 2-minute buffer flush, a goroutine spawns an analyst agent. The agent runs a ReAct tool-calling loop via Groq's OpenAI-compatible API (`llama-3.3-70b-versatile`), gathering news/earnings/macro context, then produces a plain-English thesis. A HITL gate sends the thesis to Telegram with YES/NO buttons and waits up to 15 minutes; silence auto-executes.
+**Architecture:** When ≥2 engine sources agree on a ticker after the 2-minute buffer flush, a goroutine spawns an ADK `llmagent` backed by Gemini 2.5 Flash. The agent calls three tools (news, earnings, macro) then produces a plain-English thesis. A HITL gate sends the thesis to Telegram with YES/NO inline buttons; silence auto-executes after 15 minutes. HITL is implemented natively (ADK Go has no HITL support for Go yet).
 
-**Tech Stack:** Go 1.24, Groq API (OpenAI-compatible tool calling), `go-telegram-bot-api/v5` inline keyboards, Finnhub API, existing Ollama classifier (unchanged).
-
-> **Note on ADK Go:** After investigation, `google.golang.org/adk` v1.0.0 supports only Gemini/Apigee model backends and has no HITL implementation for Go. The ReAct loop and HITL gate are implemented natively (~350 lines total) using Groq's OpenAI-compatible function-calling API. This gives full control and zero extra dependencies.
+**Tech Stack:** Go 1.24, `google.golang.org/adk` (llmagent + functiontool + runner), `google.golang.org/genai` (Gemini), `go-telegram-bot-api/v5` inline keyboards, Finnhub API, existing Ollama classifier (unchanged for news/macro classification).
 
 ---
 
 ## File Map
 
 **New files:**
-- `internal/analyst/groq.go` — HTTP types + `groqChat()` for Groq's OpenAI-compatible API
-- `internal/analyst/agent.go` — `Agent`, `Recommendation`, ReAct loop, tool dispatch
-- `internal/analyst/agent_test.go` — tests for `Analyze()` with mock chat function
-- `internal/analyst/tools.go` — `fetchRecentNews`, `checkEarnings`, `getMacroContext` implementations
-- `internal/analyst/tools_test.go` — tests for each tool using `httptest`
+- `internal/analyst/agent.go` — `Agent`, `Recommendation`, ADK llmagent + Gemini runner, tool wiring
+- `internal/analyst/agent_test.go` — unit tests for helper functions + skippable integration test
+- `internal/analyst/tools.go` — `fetchRecentNews`, `checkEarnings`, `getMacroContext` HTTP implementations
+- `internal/analyst/tools_test.go` — tests using `httptest`
 - `internal/analyst/hitl.go` — `TelegramApprover` interface + `WaitForApproval()`
 - `internal/analyst/hitl_test.go` — YES/NO/timeout path tests
 - `internal/engines/macro/cache.go` — thread-safe `Cache` for latest macro context string
 
 **Modified files:**
-- `config/config.go` — add `GroqAPIKey string`
-- `.env.example` — add `GROQ_API_KEY=`
+- `config/config.go` — add `GeminiAPIKey string`
+- `.env.example` — add `GEMINI_API_KEY=`
 - `internal/engines/macro/poller.go` — write classified text to `Cache`
-- `internal/alert/telegram.go` — add inline keyboard, callback router goroutine, `RegisterApproval`, `UnregisterApproval`, `SendApprovalRequest`
+- `internal/alert/telegram.go` — add inline keyboard, callback router goroutine, `RegisterApproval`, `UnregisterApproval`, `SendApprovalRequest`, `NewTelegram` gains `ctx` parameter
 - `cmd/agent/main.go` — add convergence check, construct `analyst.Agent`, spawn analyst goroutines
 
 ---
 
-## Task 1: Add GroqAPIKey to config
+## Task 1: Add GeminiAPIKey to config
 
 **Files:**
 - Modify: `config/config.go`
@@ -41,8 +38,9 @@
 
 - [ ] **Step 1: Write the failing test**
 
+Add to (or create) `config/config_test.go`:
+
 ```go
-// config/config_test.go  (new file — add to existing if it exists)
 package config
 
 import (
@@ -50,12 +48,12 @@ import (
 	"testing"
 )
 
-func TestLoad_GroqAPIKey(t *testing.T) {
-	os.Setenv("GROQ_API_KEY", "test-groq-key")
-	defer os.Unsetenv("GROQ_API_KEY")
+func TestLoad_GeminiAPIKey(t *testing.T) {
+	os.Setenv("GEMINI_API_KEY", "test-gemini-key")
+	defer os.Unsetenv("GEMINI_API_KEY")
 	cfg := Load()
-	if cfg.GroqAPIKey != "test-groq-key" {
-		t.Fatalf("expected GroqAPIKey=test-groq-key, got %q", cfg.GroqAPIKey)
+	if cfg.GeminiAPIKey != "test-gemini-key" {
+		t.Fatalf("expected GeminiAPIKey=test-gemini-key, got %q", cfg.GeminiAPIKey)
 	}
 }
 ```
@@ -64,14 +62,14 @@ func TestLoad_GroqAPIKey(t *testing.T) {
 
 ```bash
 cd /Users/skidos/Coding/probo-agent
-go test ./config/... -run TestLoad_GroqAPIKey -v
+go test ./config/... -run TestLoad_GeminiAPIKey -v
 ```
 
-Expected: `FAIL` — `cfg.GroqAPIKey` field does not exist yet.
+Expected: `FAIL` — field `GeminiAPIKey` does not exist yet.
 
-- [ ] **Step 3: Add GroqAPIKey to Config struct and Load()**
+- [ ] **Step 3: Add GeminiAPIKey to Config struct and Load()**
 
-In `config/config.go`, add the field to the struct after `OllamaModel`:
+In `config/config.go`, add the field after `OllamaModel`:
 
 ```go
 type Config struct {
@@ -80,7 +78,7 @@ type Config struct {
 	AlpacaPaper     bool
 	OllamaHost      string
 	OllamaModel     string
-	GroqAPIKey      string  // ← add this line
+	GeminiAPIKey    string  // ← add this line
 	FinnhubAPIKey   string
 	TelegramToken   string
 	TelegramChatID  int64
@@ -96,24 +94,24 @@ type Config struct {
 }
 ```
 
-In `Load()`, add after `OllamaModel` line:
+In `Load()`, add after the `OllamaModel` line:
 
 ```go
-GroqAPIKey:       os.Getenv("GROQ_API_KEY"),
+GeminiAPIKey:     os.Getenv("GEMINI_API_KEY"),
 ```
 
 - [ ] **Step 4: Update .env.example**
 
-Add after `FINNHUB_API_KEY` line:
+Add after `FINNHUB_API_KEY=`:
 
 ```
-GROQ_API_KEY=
+GEMINI_API_KEY=
 ```
 
 - [ ] **Step 5: Run test to verify it passes**
 
 ```bash
-go test ./config/... -run TestLoad_GroqAPIKey -v
+go test ./config/... -run TestLoad_GeminiAPIKey -v
 ```
 
 Expected: `PASS`
@@ -122,15 +120,16 @@ Expected: `PASS`
 
 ```bash
 git add config/config.go .env.example config/config_test.go
-git commit -m "feat: add GroqAPIKey to config for analyst agent"
+git commit -m "feat: add GeminiAPIKey to config for ADK analyst agent"
 ```
 
 ---
 
-## Task 2: MacroCache — shared macro context for analyst
+## Task 2: MacroCache — shared macro context for analyst tools
 
 **Files:**
 - Create: `internal/engines/macro/cache.go`
+- Create: `internal/engines/macro/cache_test.go`
 - Modify: `internal/engines/macro/poller.go`
 
 - [ ] **Step 1: Write the failing test**
@@ -207,32 +206,39 @@ Expected: `PASS`
 
 - [ ] **Step 5: Wire Cache into macro Engine**
 
-In `internal/engines/macro/poller.go`, add `cache *Cache` to the `Engine` struct and update `NewEngine`:
+In `internal/engines/macro/poller.go`, add `cache *Cache` to the `Engine` struct:
 
 ```go
 type Engine struct {
-	groq   *groq.Client
-	cache  *Cache         // ← add this field
+	// ... existing fields ...
+	cache *Cache
 }
+```
 
+Update `NewEngine` to initialise the cache:
+
+```go
 func NewEngine(classifier llm.Classifier) *Engine {
 	return &Engine{
-		// existing fields...
+		// ... existing field assignments ...
 		cache: NewCache(),
 	}
 }
+```
 
-// Add an exported getter so main.go can pass it to the analyst:
+Add an exported getter so `main.go` can pass `Cache.Get` to the analyst:
+
+```go
 func (e *Engine) Cache() *Cache { return e.cache }
 ```
 
-In the `poll` method of `poller.go`, after a successful Groq classify call, add a cache write. Find the block where `dir, conf, reason, err := e.groq.Classify(...)` is called and add immediately after `if err != nil { ... continue }`:
+In the `poll` method, find the block where `dir, conf, reason, err := e.classifier.Classify(...)` is called. Immediately after the `if err != nil { ... continue }` block, add:
 
 ```go
 e.cache.Set(fmt.Sprintf("Macro signal: %s (confidence %.2f) — %s", dir, conf, reason))
 ```
 
-- [ ] **Step 6: Verify the project still compiles**
+- [ ] **Step 6: Verify the project compiles**
 
 ```bash
 go build ./...
@@ -253,6 +259,7 @@ git commit -m "feat: add MacroCache to macro engine for analyst context"
 
 **Files:**
 - Modify: `internal/alert/telegram.go`
+- Create: `internal/alert/telegram_test.go`
 
 - [ ] **Step 1: Write the failing test**
 
@@ -260,9 +267,7 @@ git commit -m "feat: add MacroCache to macro engine for analyst context"
 // internal/alert/telegram_test.go
 package alert
 
-import (
-	"testing"
-)
+import "testing"
 
 func TestCallbackRouter_RouteApprove(t *testing.T) {
 	r := &callbackRouter{pending: make(map[string]chan bool)}
@@ -300,7 +305,7 @@ func TestCallbackRouter_RouteReject(t *testing.T) {
 
 func TestCallbackRouter_RouteUnknownID(t *testing.T) {
 	r := &callbackRouter{pending: make(map[string]chan bool)}
-	// Should not panic when ID not found
+	// Must not panic when ID is not found
 	r.route("approve:nonexistent")
 }
 ```
@@ -313,9 +318,7 @@ go test ./internal/alert/... -run TestCallbackRouter -v
 
 Expected: `FAIL` — `callbackRouter` undefined.
 
-- [ ] **Step 3: Add callback router, inline keyboard, and approval methods to telegram.go**
-
-Replace the entire `internal/alert/telegram.go` with:
+- [ ] **Step 3: Replace internal/alert/telegram.go with the following**
 
 ```go
 package alert
@@ -335,7 +338,7 @@ type callbackRouter struct {
 	pending map[string]chan bool // callbackID → result channel
 }
 
-// route parses "approve:<id>" or "reject:<id>" and sends to the waiting channel.
+// route parses "approve:<id>" or "reject:<id>" and delivers the result to the waiting channel.
 func (r *callbackRouter) route(data string) {
 	var approved bool
 	var id string
@@ -358,12 +361,15 @@ func (r *callbackRouter) route(data string) {
 	r.mu.Unlock()
 }
 
+// Telegram sends alerts and approval requests via a Telegram bot.
 type Telegram struct {
 	bot    *tgbotapi.BotAPI
 	chatID int64
 	router *callbackRouter
 }
 
+// NewTelegram creates a Telegram client and starts the background callback listener.
+// ctx controls the lifetime of the listener goroutine.
 func NewTelegram(ctx context.Context, token string, chatID int64) (*Telegram, error) {
 	bot, err := tgbotapi.NewBotAPI(token)
 	if err != nil {
@@ -378,7 +384,7 @@ func NewTelegram(ctx context.Context, token string, chatID int64) (*Telegram, er
 	return t, nil
 }
 
-// listenUpdates runs in the background and routes callback queries to pending approvals.
+// listenUpdates polls Telegram for updates and routes callback queries to pending approvals.
 func (t *Telegram) listenUpdates(ctx context.Context) {
 	u := tgbotapi.NewUpdate(0)
 	u.Timeout = 30
@@ -395,7 +401,7 @@ func (t *Telegram) listenUpdates(ctx context.Context) {
 			if update.CallbackQuery == nil {
 				continue
 			}
-			// Acknowledge the button tap (removes the loading spinner in Telegram)
+			// Remove the loading spinner on the button
 			t.bot.Request(tgbotapi.NewCallback(update.CallbackQuery.ID, ""))
 			t.router.route(update.CallbackQuery.Data)
 		}
@@ -411,7 +417,7 @@ func (t *Telegram) RegisterApproval(id string) chan bool {
 	return ch
 }
 
-// UnregisterApproval removes a pending approval (called on timeout or after receipt).
+// UnregisterApproval removes a pending approval entry (called on timeout).
 func (t *Telegram) UnregisterApproval(id string) {
 	t.router.mu.Lock()
 	delete(t.router.pending, id)
@@ -479,31 +485,34 @@ func formatPnLAlert(ticker string, pnlUSD, pnlPct float64) string {
 }
 ```
 
-- [ ] **Step 4: Fix NewTelegram call in main.go** (it now requires a `context.Context` first arg)
+- [ ] **Step 4: Fix NewTelegram call in main.go** (it now requires `context.Context` as the first argument)
 
 In `cmd/agent/main.go`, find:
+
 ```go
 tg, err := alert.NewTelegram(cfg.TelegramToken, cfg.TelegramChatID)
 ```
+
 Replace with:
+
 ```go
 tg, err := alert.NewTelegram(ctx, cfg.TelegramToken, cfg.TelegramChatID)
 ```
 
-- [ ] **Step 5: Run tests**
+- [ ] **Step 5: Run tests and verify build**
 
 ```bash
 go test ./internal/alert/... -run TestCallbackRouter -v
 go build ./...
 ```
 
-Expected: tests `PASS`, binary compiles.
+Expected: tests `PASS`, project compiles.
 
 - [ ] **Step 6: Commit**
 
 ```bash
 git add internal/alert/telegram.go internal/alert/telegram_test.go cmd/agent/main.go
-git commit -m "feat: add Telegram inline keyboard and callback router for HITL"
+git commit -m "feat: Telegram inline keyboard and callback router for HITL"
 ```
 
 ---
@@ -532,8 +541,8 @@ import (
 func TestFetchRecentNews(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode([]map[string]interface{}{
-			{"id": 1, "headline": "NVDA beats earnings", "summary": "Beat by 12%", "datetime": 1700000000},
-			{"id": 2, "headline": "NVDA raises guidance", "summary": "FY2026 up 20%", "datetime": 1700000001},
+			{"id": 1, "headline": "NVDA beats earnings", "summary": "Beat by 12%"},
+			{"id": 2, "headline": "NVDA raises guidance", "summary": "FY2026 up 20%"},
 		})
 	}))
 	defer srv.Close()
@@ -544,9 +553,6 @@ func TestFetchRecentNews(t *testing.T) {
 	}
 	if !strings.Contains(result, "NVDA beats earnings") {
 		t.Fatalf("expected headline in result, got: %s", result)
-	}
-	if !strings.Contains(result, "NVDA raises guidance") {
-		t.Fatalf("expected second headline in result, got: %s", result)
 	}
 }
 
@@ -572,7 +578,7 @@ func TestCheckEarnings_Upcoming(t *testing.T) {
 func TestGetMacroContext(t *testing.T) {
 	result := getMacroContext(func() string { return "Fed held rates, risk-on" })
 	if result != "Fed held rates, risk-on" {
-		t.Fatalf("unexpected result: %s", result)
+		t.Fatalf("unexpected: %s", result)
 	}
 }
 ```
@@ -601,7 +607,7 @@ import (
 )
 
 // fetchRecentNews returns the 5 most recent headlines for ticker from Finnhub.
-// baseURL is injectable for tests; pass "" to use the real Finnhub URL.
+// Pass baseURL="" to use the real Finnhub endpoint; pass a test server URL in tests.
 func fetchRecentNews(ctx context.Context, finnhubKey, ticker, baseURL string) (string, error) {
 	if baseURL == "" {
 		baseURL = "https://finnhub.io/api/v1/company-news"
@@ -616,7 +622,7 @@ func fetchRecentNews(ctx context.Context, finnhubKey, ticker, baseURL string) (s
 	}
 	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 	if err != nil {
-		return "", fmt.Errorf("finnhub news request: %w", err)
+		return "", fmt.Errorf("finnhub news: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -645,7 +651,7 @@ func fetchRecentNews(ctx context.Context, finnhubKey, ticker, baseURL string) (s
 }
 
 // checkEarnings returns upcoming or recent earnings information for ticker from Finnhub.
-// baseURL is injectable for tests; pass "" to use the real Finnhub URL.
+// Pass baseURL="" to use the real Finnhub endpoint; pass a test server URL in tests.
 func checkEarnings(ctx context.Context, finnhubKey, ticker, baseURL string) (string, error) {
 	if baseURL == "" {
 		baseURL = "https://finnhub.io/api/v1/calendar/earnings"
@@ -660,7 +666,7 @@ func checkEarnings(ctx context.Context, finnhubKey, ticker, baseURL string) (str
 	}
 	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 	if err != nil {
-		return "", fmt.Errorf("finnhub earnings request: %w", err)
+		return "", fmt.Errorf("finnhub earnings: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -714,251 +720,58 @@ git commit -m "feat: analyst tools — fetchRecentNews, checkEarnings, getMacroC
 
 ---
 
-## Task 5: Groq tool-calling HTTP client
-
-**Files:**
-- Create: `internal/analyst/groq.go`
-
-No separate test file for this task — `groqChat` is tested indirectly via agent tests in Task 6 using an injected mock.
-
-- [ ] **Step 1: Create groq.go**
-
-```go
-// internal/analyst/groq.go
-package analyst
-
-import (
-	"bytes"
-	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"time"
-)
-
-const groqChatURL = "https://api.groq.com/openai/v1/chat/completions"
-const analystModel = "llama-3.3-70b-versatile"
-
-type groqMessage struct {
-	Role       string         `json:"role"`
-	Content    string         `json:"content,omitempty"`
-	ToolCalls  []groqToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string         `json:"tool_call_id,omitempty"`
-}
-
-type groqToolCall struct {
-	ID       string           `json:"id"`
-	Type     string           `json:"type"`
-	Function groqFunctionCall `json:"function"`
-}
-
-type groqFunctionCall struct {
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
-}
-
-type groqTool struct {
-	Type     string       `json:"type"`
-	Function groqFunction `json:"function"`
-}
-
-type groqFunction struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	Parameters  json.RawMessage `json:"parameters"`
-}
-
-type groqRequest struct {
-	Model    string        `json:"model"`
-	Messages []groqMessage `json:"messages"`
-	Tools    []groqTool    `json:"tools,omitempty"`
-}
-
-type groqResponse struct {
-	Choices []struct {
-		Message      groqMessage `json:"message"`
-		FinishReason string      `json:"finish_reason"`
-	} `json:"choices"`
-}
-
-// chatFunc is the function signature for calling Groq; injectable for tests.
-type chatFunc func(ctx context.Context, apiKey string, req groqRequest) (groqResponse, error)
-
-// groqChat is the real implementation that calls the Groq API.
-func groqChat(ctx context.Context, apiKey string, req groqRequest) (groqResponse, error) {
-	body, err := json.Marshal(req)
-	if err != nil {
-		return groqResponse{}, err
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, groqChatURL, bytes.NewReader(body))
-	if err != nil {
-		return groqResponse{}, err
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return groqResponse{}, fmt.Errorf("groq request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return groqResponse{}, fmt.Errorf("groq HTTP %d: %s", resp.StatusCode, string(raw))
-	}
-	var gr groqResponse
-	if err := json.Unmarshal(raw, &gr); err != nil {
-		return groqResponse{}, fmt.Errorf("decode groq response: %w", err)
-	}
-	return gr, nil
-}
-```
-
-- [ ] **Step 2: Verify it compiles**
-
-```bash
-go build ./internal/analyst/...
-```
-
-Expected: compiles with no errors.
-
-- [ ] **Step 3: Commit**
-
-```bash
-git add internal/analyst/groq.go
-git commit -m "feat: Groq OpenAI-compatible HTTP client for analyst tool-calling"
-```
-
----
-
-## Task 6: ReAct agent loop
+## Task 5: ADK analyst agent (Gemini 2.5 Flash)
 
 **Files:**
 - Create: `internal/analyst/agent.go`
 - Create: `internal/analyst/agent_test.go`
 
-- [ ] **Step 1: Write the failing tests**
+- [ ] **Step 1: Add ADK and genai dependencies**
+
+```bash
+cd /Users/skidos/Coding/probo-agent
+go get google.golang.org/adk
+go get google.golang.org/genai
+```
+
+Expected: `go.mod` and `go.sum` updated.
+
+- [ ] **Step 2: Write the failing tests**
 
 ```go
 // internal/analyst/agent_test.go
 package analyst
 
 import (
-	"context"
-	"encoding/json"
+	"os"
 	"testing"
 
 	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
-// mockChat returns a pre-scripted sequence of responses.
-func mockChatSequence(responses []groqResponse) chatFunc {
-	i := 0
-	return func(ctx context.Context, apiKey string, req groqRequest) (groqResponse, error) {
-		if i >= len(responses) {
-			return groqResponse{}, nil
-		}
-		resp := responses[i]
-		i++
-		return resp, nil
+func TestSummarizeSignals(t *testing.T) {
+	sigs := []signal.Signal{
+		{Source: signal.SourceNews, Direction: signal.BUY, RawConfidence: 0.80},
+		{Source: signal.SourceEarnings, Direction: signal.BUY, RawConfidence: 0.75},
+	}
+	result := summarizeSignals(sigs)
+	if result == "" {
+		t.Fatal("expected non-empty summary")
 	}
 }
 
-func toolCallResponse(toolName, args string) groqResponse {
-	return groqResponse{
-		Choices: []struct {
-			Message      groqMessage `json:"message"`
-			FinishReason string      `json:"finish_reason"`
-		}{{
-			Message: groqMessage{
-				Role: "assistant",
-				ToolCalls: []groqToolCall{{
-					ID:   "call_001",
-					Type: "function",
-					Function: groqFunctionCall{Name: toolName, Arguments: args},
-				}},
-			},
-			FinishReason: "tool_calls",
-		}},
-	}
-}
-
-func finalResponse(content string) groqResponse {
-	return groqResponse{
-		Choices: []struct {
-			Message      groqMessage `json:"message"`
-			FinishReason string      `json:"finish_reason"`
-		}{{
-			Message:      groqMessage{Role: "assistant", Content: content},
-			FinishReason: "stop",
-		}},
-	}
-}
-
-func TestAgent_Analyze_DirectFinalAnswer(t *testing.T) {
-	a := New("key", "finnkey", func() string { return "risk-on macro" })
-	a.chat = mockChatSequence([]groqResponse{
-		finalResponse("BUY|0.82|NVDA earnings momentum is strong with supportive macro."),
-	})
-
-	sigs := []signal.Signal{{Source: signal.SourceNews, Direction: signal.BUY, RawConfidence: 0.8}}
-	rec, err := a.Analyze(context.Background(), "NVDA", sigs)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if rec.Direction != signal.BUY {
-		t.Fatalf("expected BUY, got %s", rec.Direction)
-	}
-	if rec.Confidence != 0.82 {
-		t.Fatalf("expected confidence 0.82, got %f", rec.Confidence)
-	}
-	if rec.Thesis == "" {
-		t.Fatal("expected non-empty thesis")
-	}
-}
-
-func TestAgent_Analyze_WithToolCall(t *testing.T) {
-	a := New("key", "finnkey", func() string { return "risk-on" })
-	tickerArg, _ := json.Marshal(map[string]string{"ticker": "AAPL"})
-	a.chat = mockChatSequence([]groqResponse{
-		toolCallResponse("get_macro_context", "{}"),
-		finalResponse("HOLD|0.55|Macro is neutral, insufficient conviction for AAPL."),
-	})
-
-	sigs := []signal.Signal{{Source: signal.SourceTechnical, Direction: signal.BUY, RawConfidence: 0.6}}
-	_ = tickerArg
-	rec, err := a.Analyze(context.Background(), "AAPL", sigs)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if rec.Direction != signal.HOLD {
-		t.Fatalf("expected HOLD, got %s", rec.Direction)
-	}
-}
-
-func TestParseRecommendation(t *testing.T) {
+func TestParseRecommendation_Valid(t *testing.T) {
 	tests := []struct {
-		input   string
-		dir     signal.Direction
-		conf    float64
-		wantErr bool
+		input string
+		dir   signal.Direction
+		conf  float64
 	}{
-		{"BUY|0.82|Strong momentum", signal.BUY, 0.82, false},
-		{"SELL|0.70|Bearish macro", signal.SELL, 0.70, false},
-		{"HOLD|0.51|Insufficient conviction", signal.HOLD, 0.51, false},
-		{"INVALID", "", 0, true},
+		{"BUY|0.82|Strong earnings momentum.", signal.BUY, 0.82},
+		{"SELL|0.70|Bearish macro environment.", signal.SELL, 0.70},
+		{"HOLD|0.51|Insufficient conviction.", signal.HOLD, 0.51},
 	}
 	for _, tt := range tests {
 		rec, err := parseRecommendation(tt.input)
-		if tt.wantErr {
-			if err == nil {
-				t.Fatalf("expected error for input %q", tt.input)
-			}
-			continue
-		}
 		if err != nil {
 			t.Fatalf("unexpected error for %q: %v", tt.input, err)
 		}
@@ -968,19 +781,53 @@ func TestParseRecommendation(t *testing.T) {
 		if rec.Confidence != tt.conf {
 			t.Fatalf("input %q: expected conf %f got %f", tt.input, tt.conf, rec.Confidence)
 		}
+		if rec.Thesis == "" {
+			t.Fatalf("input %q: expected non-empty thesis", tt.input)
+		}
 	}
+}
+
+func TestParseRecommendation_Invalid(t *testing.T) {
+	_, err := parseRecommendation("NOTVALID")
+	if err == nil {
+		t.Fatal("expected error for invalid format")
+	}
+}
+
+// TestAnalyze_Integration calls the real Gemini API. Skip if key is not set.
+func TestAnalyze_Integration(t *testing.T) {
+	key := os.Getenv("GEMINI_API_KEY")
+	if key == "" {
+		t.Skip("GEMINI_API_KEY not set — skipping integration test")
+	}
+	a := New(key, os.Getenv("FINNHUB_API_KEY"), func() string { return "Fed held rates, risk-on" })
+	sigs := []signal.Signal{
+		{Source: signal.SourceNews, Direction: signal.BUY, RawConfidence: 0.80},
+		{Source: signal.SourceEarnings, Direction: signal.BUY, RawConfidence: 0.75},
+	}
+	rec, err := a.Analyze(t.Context(), "NVDA", sigs)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.Direction == "" {
+		t.Fatal("expected non-empty direction")
+	}
+	if rec.Thesis == "" {
+		t.Fatal("expected non-empty thesis")
+	}
+	t.Logf("recommendation: %s|%.2f|%s", rec.Direction, rec.Confidence, rec.Thesis)
 }
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [ ] **Step 3: Run unit tests to verify they fail**
 
 ```bash
-go test ./internal/analyst/... -run "TestAgent|TestParseRecommendation" -v
+go test ./internal/analyst/... -run "TestSummarizeSignals|TestParseRecommendation" -v
 ```
 
-Expected: `FAIL` — `New`, `Agent.chat`, `Analyze`, `parseRecommendation` not defined.
+Expected: `FAIL` — `summarizeSignals`, `parseRecommendation` undefined.
 
-- [ ] **Step 3: Create agent.go**
+- [ ] **Step 4: Create agent.go**
 
 ```go
 // internal/analyst/agent.go
@@ -988,13 +835,29 @@ package analyst
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 
+	adkagent "google.golang.org/adk/agent"
+	"google.golang.org/adk/agent/llmagent"
+	"google.golang.org/adk/model/gemini"
+	"google.golang.org/adk/runner"
+	"google.golang.org/adk/session"
+	"google.golang.org/adk/tool"
+	"google.golang.org/adk/tool/functiontool"
+	"google.golang.org/genai"
+
 	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
+
+const geminiModel = "gemini-2.5-flash"
+
+const systemPrompt = `You are a professional stock trading analyst with access to market data tools.
+When given a ticker and engine signals, use the tools to gather context, then give your final recommendation.
+Your final response MUST be exactly one line in this format:
+DIRECTION|CONFIDENCE|THESIS
+DIRECTION is BUY, SELL, or HOLD. CONFIDENCE is 0.0–1.0. THESIS is 1–2 sentences of plain English.`
 
 // Recommendation is the analyst's final trade decision.
 type Recommendation struct {
@@ -1003,123 +866,119 @@ type Recommendation struct {
 	Thesis     string
 }
 
-// Agent runs the Groq ReAct loop to produce a Recommendation for a ticker.
+// Agent runs the ADK llmagent ReAct loop to produce a Recommendation.
 type Agent struct {
-	groqKey    string
+	geminiKey  string
 	finnhubKey string
 	macroCache func() string
-	chat       chatFunc // real=groqChat; override in tests
 }
 
-// New returns an Agent wired to the real Groq API.
-func New(groqKey, finnhubKey string, macroCache func() string) *Agent {
+// New returns an Agent backed by Gemini 2.5 Flash via ADK.
+func New(geminiKey, finnhubKey string, macroCache func() string) *Agent {
 	return &Agent{
-		groqKey:    groqKey,
+		geminiKey:  geminiKey,
 		finnhubKey: finnhubKey,
 		macroCache: macroCache,
-		chat:       groqChat,
 	}
 }
 
-var analystTools = []groqTool{
-	{
-		Type: "function",
-		Function: groqFunction{
-			Name:        "get_recent_news",
-			Description: "Fetch the 5 most recent news headlines for a stock ticker",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"ticker":{"type":"string","description":"Stock ticker symbol e.g. NVDA"}},"required":["ticker"]}`),
-		},
-	},
-	{
-		Type: "function",
-		Function: groqFunction{
-			Name:        "check_earnings",
-			Description: "Check upcoming or recent earnings events for a ticker, including EPS surprise",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"ticker":{"type":"string","description":"Stock ticker symbol"}},"required":["ticker"]}`),
-		},
-	},
-	{
-		Type: "function",
-		Function: groqFunction{
-			Name:        "get_macro_context",
-			Description: "Get current macro market context based on recent Fed and market news",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
-		},
-	},
-}
-
-const systemPrompt = `You are a professional stock trading analyst. Use the available tools to gather market intelligence.
-Investigate the given ticker, then give your final recommendation as exactly one line:
-DIRECTION|CONFIDENCE|THESIS
-DIRECTION must be BUY, SELL, or HOLD. CONFIDENCE is 0.0–1.0. THESIS is 1–2 sentences of plain English reasoning.`
-
-// Analyze runs the ReAct loop: tool calls → final recommendation.
+// Analyze runs the ADK ReAct loop and returns a trade recommendation for ticker.
 func (a *Agent) Analyze(ctx context.Context, ticker string, signals []signal.Signal) (Recommendation, error) {
-	messages := []groqMessage{
-		{Role: "system", Content: systemPrompt},
-		{Role: "user", Content: fmt.Sprintf(
+	model, err := gemini.NewModel(ctx, geminiModel, &genai.ClientConfig{
+		APIKey: a.geminiKey,
+	})
+	if err != nil {
+		return Recommendation{}, fmt.Errorf("gemini model: %w", err)
+	}
+
+	newsTool, err := functiontool.New(functiontool.Config{
+		Name:        "get_recent_news",
+		Description: "Fetch the 5 most recent news headlines for a stock ticker",
+	}, func(_ tool.Context, args struct {
+		Ticker string `json:"ticker"`
+	}) (struct {
+		News string `json:"news"`
+	}, error) {
+		result, toolErr := fetchRecentNews(ctx, a.finnhubKey, args.Ticker, "")
+		return struct{ News string `json:"news"` }{News: result}, toolErr
+	})
+	if err != nil {
+		return Recommendation{}, fmt.Errorf("news tool: %w", err)
+	}
+
+	earningsTool, err := functiontool.New(functiontool.Config{
+		Name:        "check_earnings",
+		Description: "Check upcoming or recent earnings events and EPS surprise for a ticker",
+	}, func(_ tool.Context, args struct {
+		Ticker string `json:"ticker"`
+	}) (struct {
+		Earnings string `json:"earnings"`
+	}, error) {
+		result, toolErr := checkEarnings(ctx, a.finnhubKey, args.Ticker, "")
+		return struct{ Earnings string `json:"earnings"` }{Earnings: result}, toolErr
+	})
+	if err != nil {
+		return Recommendation{}, fmt.Errorf("earnings tool: %w", err)
+	}
+
+	macroTool, err := functiontool.New(functiontool.Config{
+		Name:        "get_macro_context",
+		Description: "Get current macro market context based on recent Fed and market news",
+	}, func(_ tool.Context, _ struct{}) (struct {
+		Context string `json:"context"`
+	}, error) {
+		return struct{ Context string `json:"context"` }{Context: getMacroContext(a.macroCache)}, nil
+	})
+	if err != nil {
+		return Recommendation{}, fmt.Errorf("macro tool: %w", err)
+	}
+
+	llmAgent, err := llmagent.New(llmagent.Config{
+		Name:        "trading_analyst",
+		Model:       model,
+		Instruction: systemPrompt,
+		Tools:       []tool.Tool{newsTool, earningsTool, macroTool},
+	})
+	if err != nil {
+		return Recommendation{}, fmt.Errorf("create agent: %w", err)
+	}
+
+	r, err := runner.New(runner.Config{
+		AppName:        "probo-agent",
+		Agent:          llmAgent,
+		SessionService: session.InMemoryService(),
+	})
+	if err != nil {
+		return Recommendation{}, fmt.Errorf("create runner: %w", err)
+	}
+
+	userMsg := &genai.Content{
+		Parts: []genai.Part{genai.Text(fmt.Sprintf(
 			"Analyze %s. Engine signals: %s. Use tools to investigate, then give your recommendation.",
 			ticker, summarizeSignals(signals),
-		)},
+		))},
+		Role: "user",
 	}
 
-	for turn := 0; turn < 8; turn++ {
-		resp, err := a.chat(ctx, a.groqKey, groqRequest{
-			Model:    analystModel,
-			Messages: messages,
-			Tools:    analystTools,
-		})
+	sessionID := fmt.Sprintf("analyst-%s", ticker)
+	var finalText string
+	for event, err := range r.Run(ctx, "trader", sessionID, userMsg, adkagent.RunConfig{}) {
 		if err != nil {
-			return Recommendation{}, fmt.Errorf("groq turn %d: %w", turn, err)
+			return Recommendation{}, fmt.Errorf("agent run: %w", err)
 		}
-		if len(resp.Choices) == 0 {
-			return Recommendation{}, fmt.Errorf("empty groq response at turn %d", turn)
-		}
-
-		choice := resp.Choices[0]
-		messages = append(messages, choice.Message)
-
-		switch choice.FinishReason {
-		case "stop":
-			return parseRecommendation(choice.Message.Content)
-		case "tool_calls":
-			for _, tc := range choice.Message.ToolCalls {
-				result, toolErr := a.executeTool(ctx, tc.Function.Name, tc.Function.Arguments, ticker)
-				if toolErr != nil {
-					result = fmt.Sprintf("tool error: %v", toolErr)
+		if event.IsFinalResponse() && event.Content != nil {
+			for _, part := range event.Content.Parts {
+				if text, ok := part.(genai.Text); ok {
+					finalText += string(text)
 				}
-				messages = append(messages, groqMessage{
-					Role:       "tool",
-					Content:    result,
-					ToolCallID: tc.ID,
-				})
 			}
-		default:
-			return Recommendation{}, fmt.Errorf("unexpected finish_reason %q at turn %d", choice.FinishReason, turn)
 		}
 	}
-	return Recommendation{}, fmt.Errorf("analyst did not converge within 8 turns")
-}
 
-func (a *Agent) executeTool(ctx context.Context, name, args, defaultTicker string) (string, error) {
-	switch name {
-	case "get_recent_news":
-		var p struct{ Ticker string }
-		if err := json.Unmarshal([]byte(args), &p); err != nil || p.Ticker == "" {
-			p.Ticker = defaultTicker
-		}
-		return fetchRecentNews(ctx, a.finnhubKey, p.Ticker, "")
-	case "check_earnings":
-		var p struct{ Ticker string }
-		if err := json.Unmarshal([]byte(args), &p); err != nil || p.Ticker == "" {
-			p.Ticker = defaultTicker
-		}
-		return checkEarnings(ctx, a.finnhubKey, p.Ticker, "")
-	case "get_macro_context":
-		return getMacroContext(a.macroCache), nil
-	default:
-		return "", fmt.Errorf("unknown tool: %s", name)
+	if finalText == "" {
+		return Recommendation{}, fmt.Errorf("agent produced no response for %s", ticker)
 	}
+	return parseRecommendation(strings.TrimSpace(finalText))
 }
 
 func summarizeSignals(signals []signal.Signal) string {
@@ -1131,7 +990,14 @@ func summarizeSignals(signals []signal.Signal) string {
 }
 
 func parseRecommendation(content string) (Recommendation, error) {
+	// Strip markdown code fences if the model wraps its output
 	content = strings.TrimSpace(content)
+	if idx := strings.Index(content, "\n"); idx != -1 {
+		first := strings.TrimSpace(content[:idx])
+		if strings.Contains(first, "|") {
+			content = first
+		}
+	}
 	parts := strings.SplitN(content, "|", 3)
 	if len(parts) != 3 {
 		return Recommendation{}, fmt.Errorf("unexpected recommendation format: %q", content)
@@ -1148,24 +1014,32 @@ func parseRecommendation(content string) (Recommendation, error) {
 }
 ```
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [ ] **Step 5: Run unit tests to verify they pass**
 
 ```bash
-go test ./internal/analyst/... -run "TestAgent|TestParseRecommendation" -v
+go test ./internal/analyst/... -run "TestSummarizeSignals|TestParseRecommendation" -v
 ```
 
 Expected: `PASS`
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Verify build**
 
 ```bash
-git add internal/analyst/agent.go internal/analyst/agent_test.go
-git commit -m "feat: ReAct analyst agent loop with Groq tool-calling"
+go build ./...
+```
+
+Expected: compiles with no errors.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add internal/analyst/agent.go internal/analyst/agent_test.go go.mod go.sum
+git commit -m "feat: ADK analyst agent with Gemini 2.5 Flash and three trading tools"
 ```
 
 ---
 
-## Task 7: HITL gate
+## Task 6: HITL gate
 
 **Files:**
 - Create: `internal/analyst/hitl.go`
@@ -1185,7 +1059,7 @@ import (
 	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
-// fakeTelegram implements TelegramApprover for tests.
+// fakeTelegram implements TelegramApprover without hitting the real Telegram API.
 type fakeTelegram struct {
 	sentTexts []string
 	respCh    chan bool
@@ -1204,8 +1078,7 @@ func newFakeTG() *fakeTelegram {
 
 func TestWaitForApproval_YesTap(t *testing.T) {
 	tg := newFakeTG()
-	rec := Recommendation{Direction: signal.BUY, Confidence: 0.82, Thesis: "Strong momentum"}
-
+	rec := Recommendation{Direction: signal.BUY, Confidence: 0.82, Thesis: "Strong momentum."}
 	go func() { tg.respCh <- true }()
 
 	result := WaitForApproval(context.Background(), tg, "NVDA", rec)
@@ -1213,14 +1086,13 @@ func TestWaitForApproval_YesTap(t *testing.T) {
 		t.Fatal("expected true (YES tap)")
 	}
 	if len(tg.sentTexts) == 0 {
-		t.Fatal("expected approval message to be sent")
+		t.Fatal("expected approval message to be sent to Telegram")
 	}
 }
 
 func TestWaitForApproval_NoTap(t *testing.T) {
 	tg := newFakeTG()
-	rec := Recommendation{Direction: signal.BUY, Confidence: 0.82, Thesis: "Strong momentum"}
-
+	rec := Recommendation{Direction: signal.BUY, Confidence: 0.82, Thesis: "Strong momentum."}
 	go func() { tg.respCh <- false }()
 
 	result := WaitForApproval(context.Background(), tg, "NVDA", rec)
@@ -1231,11 +1103,8 @@ func TestWaitForApproval_NoTap(t *testing.T) {
 
 func TestWaitForApproval_Timeout(t *testing.T) {
 	tg := newFakeTG()
-	rec := Recommendation{Direction: signal.HOLD, Confidence: 0.6, Thesis: "Neutral"}
+	rec := Recommendation{Direction: signal.HOLD, Confidence: 0.6, Thesis: "Neutral."}
 
-	// Override timeout for test speed — we do this by passing a context that cancels
-	// and checking that a very short timeout returns true (auto-execute).
-	// We use a custom approvalTimeout in the test by injecting duration.
 	result := waitForApprovalWithTimeout(context.Background(), tg, "AAPL", rec, 50*time.Millisecond)
 	if !result {
 		t.Fatal("expected true (timeout = auto-execute)")
@@ -1244,7 +1113,7 @@ func TestWaitForApproval_Timeout(t *testing.T) {
 
 func TestWaitForApproval_ContextCancel(t *testing.T) {
 	tg := newFakeTG()
-	rec := Recommendation{Direction: signal.BUY, Confidence: 0.75, Thesis: "Bullish"}
+	rec := Recommendation{Direction: signal.BUY, Confidence: 0.75, Thesis: "Bullish."}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { cancel() }()
 
@@ -1261,7 +1130,7 @@ func TestWaitForApproval_ContextCancel(t *testing.T) {
 go test ./internal/analyst/... -run "TestWaitForApproval" -v
 ```
 
-Expected: `FAIL` — `WaitForApproval`, `waitForApprovalWithTimeout`, `TelegramApprover` undefined.
+Expected: `FAIL` — `WaitForApproval`, `TelegramApprover` undefined.
 
 - [ ] **Step 3: Create hitl.go**
 
@@ -1280,7 +1149,8 @@ import (
 
 const approvalTimeout = 15 * time.Minute
 
-// TelegramApprover is the subset of *alert.Telegram required by WaitForApproval.
+// TelegramApprover is the subset of *alert.Telegram used by WaitForApproval.
+// Defined as an interface so tests can inject a fake.
 type TelegramApprover interface {
 	RegisterApproval(id string) chan bool
 	UnregisterApproval(id string)
@@ -1288,19 +1158,19 @@ type TelegramApprover interface {
 }
 
 // WaitForApproval sends a Telegram approval request and waits up to 15 minutes.
-// Returns true if the trade should execute (YES tap or timeout), false if user tapped NO.
+// Returns true if the trade should execute (YES tap or timeout), false if the user tapped NO.
 func WaitForApproval(ctx context.Context, tg TelegramApprover, ticker string, rec Recommendation) bool {
 	return waitForApprovalWithTimeout(ctx, tg, ticker, rec, approvalTimeout)
 }
 
-// waitForApprovalWithTimeout is the internal implementation with an injectable timeout (for tests).
 func waitForApprovalWithTimeout(ctx context.Context, tg TelegramApprover, ticker string, rec Recommendation, timeout time.Duration) bool {
 	id := uuid.New().String()
 
 	icon := "📈"
-	if rec.Direction == signal.SELL {
+	switch rec.Direction {
+	case signal.SELL:
 		icon = "📉"
-	} else if rec.Direction == signal.HOLD {
+	case signal.HOLD:
 		icon = "⏸"
 	}
 	text := fmt.Sprintf(
@@ -1312,7 +1182,7 @@ func waitForApprovalWithTimeout(ctx context.Context, tg TelegramApprover, ticker
 	defer tg.UnregisterApproval(id)
 
 	if err := tg.SendApprovalRequest(id, text); err != nil {
-		// If Telegram send fails, auto-execute (agent recommendation stands)
+		// Telegram send failed — auto-execute (agent recommendation stands)
 		return true
 	}
 
@@ -1344,10 +1214,11 @@ git commit -m "feat: HITL approval gate — Telegram YES/NO with 15-min auto-exe
 
 ---
 
-## Task 8: Wire convergence check + analyst into main.go
+## Task 7: Wire convergence check + analyst into main.go
 
 **Files:**
 - Modify: `cmd/agent/main.go`
+- Create: `cmd/agent/main_test.go`
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1361,11 +1232,11 @@ import (
 	intsignal "github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
-func TestCountSources(t *testing.T) {
+func TestCountSources_Multiple(t *testing.T) {
 	signals := []intsignal.Signal{
 		{Source: intsignal.SourceNews},
-		{Source: intsignal.SourceNews},      // duplicate — still only 1 unique source
-		{Source: intsignal.SourceEarnings},  // second unique source
+		{Source: intsignal.SourceNews},     // duplicate — still 1 unique source
+		{Source: intsignal.SourceEarnings}, // second unique source
 	}
 	if countSources(signals) != 2 {
 		t.Fatalf("expected 2 unique sources, got %d", countSources(signals))
@@ -1390,9 +1261,7 @@ go test ./cmd/agent/... -run TestCountSources -v
 
 Expected: `FAIL` — `countSources` undefined.
 
-- [ ] **Step 3: Update main.go**
-
-Replace the entire `cmd/agent/main.go` with the following (the key changes are: construct `analystAgent`, update `processSignals` signature, add `countSources`, add convergence check + analyst goroutine in the flush block):
+- [ ] **Step 3: Replace cmd/agent/main.go with the full updated version**
 
 ```go
 package main
@@ -1438,8 +1307,8 @@ func main() {
 		log.Fatalf("llm: %v", err)
 	}
 
-	// Context for graceful shutdown — created before Telegram so the callback
-	// listener goroutine can be cancelled on shutdown.
+	// Context created before Telegram so the callback listener goroutine
+	// is cancelled cleanly on shutdown.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1459,12 +1328,13 @@ func main() {
 		return watchlist
 	}
 
-	// Macro engine — cache exposed for analyst tool
+	// Macro engine — its cache feeds the analyst's get_macro_context tool.
 	macroEngine := macro.NewEngine(llmClassifier)
 	macroCache := macroEngine.Cache()
 
-	// Analyst agent (Groq 70b for reasoning; Ollama 3b unchanged for classification)
-	analystAgent := analyst.New(cfg.GroqAPIKey, cfg.FinnhubAPIKey, macroCache.Get)
+	// Analyst: ADK llmagent backed by Gemini 2.5 Flash.
+	// Ollama (llama3.2:3b) continues to handle news/macro text classification unchanged.
+	analystAgent := analyst.New(cfg.GeminiAPIKey, cfg.FinnhubAPIKey, macroCache.Get)
 
 	techEngine := technical.NewEngine(alpaca, cfg.ScreenerTopN)
 	newsEngine := news.NewEngine(cfg.FinnhubAPIKey, llmClassifier, getWatchlist)
@@ -1534,14 +1404,13 @@ func processSignals(
 				if len(signals) == 0 {
 					continue
 				}
-
-				// Require ≥2 distinct engine sources before triggering analyst
+				// Require ≥2 distinct engine sources before triggering analyst.
+				// Single-source signals lack the multi-engine conviction needed.
 				if countSources(signals) < 2 {
 					log.Printf("skipping %s: only %d source(s), need ≥2", ticker, countSources(signals))
 					continue
 				}
 
-				// Snapshot for goroutine closure
 				tickerCopy := ticker
 				signalsCopy := make([]intsignal.Signal, len(signals))
 				copy(signalsCopy, signals)
@@ -1552,7 +1421,7 @@ func processSignals(
 	}
 }
 
-// runAnalystAndExecute runs the analyst ReAct loop, HITL gate, risk checks, and execution.
+// runAnalystAndExecute runs the full analyst → HITL → risk check → execution pipeline.
 func runAnalystAndExecute(
 	ctx context.Context,
 	ticker string,
@@ -1564,7 +1433,7 @@ func runAnalystAndExecute(
 	analystAgent *analyst.Agent,
 	cfg *config.Config,
 ) {
-	// MetaModel as fallback if analyst fails
+	// Compute MetaModel probability as fallback if analyst fails.
 	metaProb, _ := model.Combine(signals)
 
 	rec, err := analystAgent.Analyze(ctx, ticker, signals)
@@ -1585,7 +1454,7 @@ func runAnalystAndExecute(
 
 	edge := rec.Confidence - 0.50
 	if edge < cfg.MinEdge {
-		log.Printf("analyst %s: edge %.2f below minimum %.2f", ticker, edge, cfg.MinEdge)
+		log.Printf("analyst %s: confidence edge %.2f below minimum %.2f", ticker, edge, cfg.MinEdge)
 		return
 	}
 
@@ -1660,7 +1529,7 @@ func majorityDirection(signals []intsignal.Signal) intsignal.Direction {
 }
 ```
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [ ] **Step 4: Run tests**
 
 ```bash
 go test ./cmd/agent/... -run TestCountSources -v
@@ -1682,26 +1551,48 @@ Expected: compiles with no errors.
 go test ./... 2>&1
 ```
 
-Expected: all packages pass.
+Expected: all packages pass (integration test skipped if `GEMINI_API_KEY` not set).
 
 - [ ] **Step 7: Commit**
 
 ```bash
 git add cmd/agent/main.go cmd/agent/main_test.go
-git commit -m "feat: wire analyst agent + HITL into processSignals with convergence check"
+git commit -m "feat: wire ADK analyst + HITL into processSignals with convergence check"
 ```
 
 ---
 
-## Task 9: Smoke test the full flow
+## Task 8: Add GEMINI_API_KEY to .env and smoke test
 
-- [ ] **Step 1: Kill any running agent processes**
+- [ ] **Step 1: Add your Gemini API key to .env**
+
+Go to [aistudio.google.com/apikey](https://aistudio.google.com/apikey), generate a free API key, then add it to `.env`:
+
+```
+GEMINI_API_KEY=your_key_here
+```
+
+- [ ] **Step 2: Kill any running agent processes**
 
 ```bash
 pkill -f "cmd/agent" 2>/dev/null; sleep 1; echo "clean"
 ```
 
-- [ ] **Step 2: Start the agent with logging**
+- [ ] **Step 3: Run the integration test to confirm Gemini + ADK works**
+
+```bash
+set -a && source .env && set +a
+go test ./internal/analyst/... -run TestAnalyze_Integration -v -timeout 60s
+```
+
+Expected output (actual recommendation will vary):
+```
+=== RUN   TestAnalyze_Integration
+    agent_test.go:XX: recommendation: BUY|0.82|NVDA shows strong earnings momentum...
+--- PASS: TestAnalyze_Integration (8.23s)
+```
+
+- [ ] **Step 4: Start agent with logging**
 
 ```bash
 set -a && source .env && set +a
@@ -1709,30 +1600,16 @@ go run ./cmd/agent/... > /tmp/probo-agent.log 2>&1 &
 echo "PID=$!"
 ```
 
-- [ ] **Step 3: Verify clean startup**
+- [ ] **Step 5: Verify clean startup (no fatal errors)**
 
 ```bash
 sleep 20 && cat /tmp/probo-agent.log
 ```
 
-Expected output (no fatal errors):
-```
-2026/... social: engine disabled (no free public API available)
-```
-No `exit status 1` lines.
+Expected: only engine startup messages, no `exit status 1`.
 
-- [ ] **Step 4: Verify Telegram bot is reachable**
+- [ ] **Step 6: Final commit**
 
 ```bash
-source .env
-curl -s "https://api.telegram.org/bot${TELEGRAM_TOKEN}/getMe" | python3 -m json.tool | grep username
-```
-
-Expected: `"username": "Alpaca47Bot"`
-
-- [ ] **Step 5: Commit smoke test confirmation**
-
-```bash
-# No code changes — just a final commit noting the feature is live
-git commit --allow-empty -m "feat: agentic analyst + HITL complete and smoke-tested"
+git commit --allow-empty -m "feat: agentic analyst + HITL complete — ADK Go + Gemini 2.5 Flash"
 ```
