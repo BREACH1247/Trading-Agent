@@ -40,6 +40,46 @@ func TestFormatPnLAlert(t *testing.T) {
 	}
 }
 
+func TestCallbackRouter_RouteApprove(t *testing.T) {
+	r := &callbackRouter{pending: make(map[string]chan bool)}
+	ch := make(chan bool, 1)
+	r.pending["abc123"] = ch
+
+	r.route("approve:abc123")
+
+	select {
+	case result := <-ch:
+		if !result {
+			t.Fatal("expected true for approve")
+		}
+	default:
+		t.Fatal("no value sent to channel")
+	}
+}
+
+func TestCallbackRouter_RouteReject(t *testing.T) {
+	r := &callbackRouter{pending: make(map[string]chan bool)}
+	ch := make(chan bool, 1)
+	r.pending["xyz789"] = ch
+
+	r.route("reject:xyz789")
+
+	select {
+	case result := <-ch:
+		if result {
+			t.Fatal("expected false for reject")
+		}
+	default:
+		t.Fatal("no value sent to channel")
+	}
+}
+
+func TestCallbackRouter_RouteUnknownID(t *testing.T) {
+	r := &callbackRouter{pending: make(map[string]chan bool)}
+	// Must not panic when ID is not found
+	r.route("approve:nonexistent")
+}
+
 func contains(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || len(s) > 0 && containsStr(s, substr))
 }

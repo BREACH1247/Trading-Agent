@@ -9,20 +9,20 @@ import (
 	"sync"
 	"time"
 
-	"github.com/BREACH1247/ProboAgent/config"
-	"github.com/BREACH1247/ProboAgent/internal/alert"
-	alpacaclient "github.com/BREACH1247/ProboAgent/internal/alpaca"
-	"github.com/BREACH1247/ProboAgent/internal/engines/earnings"
-	"github.com/BREACH1247/ProboAgent/internal/engines/macro"
-	"github.com/BREACH1247/ProboAgent/internal/engines/news"
-	"github.com/BREACH1247/ProboAgent/internal/engines/social"
-	"github.com/BREACH1247/ProboAgent/internal/engines/technical"
-	"github.com/BREACH1247/ProboAgent/internal/groq"
-	"github.com/BREACH1247/ProboAgent/internal/metamodel"
-	"github.com/BREACH1247/ProboAgent/internal/pipeline"
-	"github.com/BREACH1247/ProboAgent/internal/queue"
-	intsignal "github.com/BREACH1247/ProboAgent/internal/signal"
-	"github.com/BREACH1247/ProboAgent/internal/store"
+	"github.com/BREACH1247/AlpacaAgent/config"
+	"github.com/BREACH1247/AlpacaAgent/internal/alert"
+	alpacaclient "github.com/BREACH1247/AlpacaAgent/internal/alpaca"
+	"github.com/BREACH1247/AlpacaAgent/internal/engines/earnings"
+	"github.com/BREACH1247/AlpacaAgent/internal/engines/macro"
+	"github.com/BREACH1247/AlpacaAgent/internal/engines/news"
+	"github.com/BREACH1247/AlpacaAgent/internal/engines/social"
+	"github.com/BREACH1247/AlpacaAgent/internal/engines/technical"
+	"github.com/BREACH1247/AlpacaAgent/internal/llmwire"
+	"github.com/BREACH1247/AlpacaAgent/internal/metamodel"
+	"github.com/BREACH1247/AlpacaAgent/internal/pipeline"
+	"github.com/BREACH1247/AlpacaAgent/internal/queue"
+	intsignal "github.com/BREACH1247/AlpacaAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/store"
 )
 
 func main() {
@@ -37,10 +37,17 @@ func main() {
 
 	// Clients
 	alpaca := alpacaclient.NewClient(cfg.AlpacaAPIKey, cfg.AlpacaSecretKey, cfg.AlpacaPaper)
-	groqClient := groq.NewClient(cfg.GroqAPIKey)
+	llmClassifier, err := llmwire.NewClassifier(cfg)
+	if err != nil {
+		log.Fatalf("llm: %v", err)
+	}
+
+	// Context for graceful shutdown
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	// Telegram
-	tg, err := alert.NewTelegram(cfg.TelegramToken, cfg.TelegramChatID)
+	tg, err := alert.NewTelegram(ctx, cfg.TelegramToken, cfg.TelegramChatID)
 	if err != nil {
 		log.Fatalf("telegram: %v", err)
 	}
@@ -51,7 +58,7 @@ func main() {
 
 	// Shared active watchlist (updated by technical engine)
 	var watchlistMu sync.RWMutex
-	watchlist := technical.SP500NasdaqSymbols[:10] // seed with first 10 (respects Groq 30 RPM free tier)
+	watchlist := technical.SP500NasdaqSymbols[:10] // seed with first 10 (limits LLM classify volume)
 	getWatchlist := func() []string {
 		watchlistMu.RLock()
 		defer watchlistMu.RUnlock()
@@ -60,19 +67,15 @@ func main() {
 
 	// Engines
 	techEngine := technical.NewEngine(alpaca, cfg.ScreenerTopN)
-	newsEngine := news.NewEngine(cfg.FinnhubAPIKey, groqClient, getWatchlist)
+	newsEngine := news.NewEngine(cfg.FinnhubAPIKey, llmClassifier, getWatchlist)
 	earningsEngine := earnings.NewEngine(cfg.FinnhubAPIKey)
-	macroEngine := macro.NewEngine(groqClient)
-	socialEngine := social.NewEngine(groqClient, getWatchlist)
+	macroEngine := macro.NewEngine(llmClassifier)
+	socialEngine := social.NewEngine(llmClassifier, getWatchlist)
 
 	// Meta-model
 	model := metamodel.NewModel(db)
 	trainer := metamodel.NewTrainer(db)
 	go trainer.Run()
-
-	// Context for graceful shutdown
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	// Start engines
 	for _, eng := range []interface {
