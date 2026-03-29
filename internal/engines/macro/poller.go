@@ -2,13 +2,14 @@ package macro
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strings"
 	"time"
 
-	"github.com/BREACH1247/ProboAgent/internal/groq"
-	"github.com/BREACH1247/ProboAgent/internal/queue"
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/llm"
+	"github.com/BREACH1247/AlpacaAgent/internal/queue"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 	"github.com/google/uuid"
 	"github.com/mmcdole/gofeed"
 )
@@ -21,47 +22,57 @@ var macroFeeds = []string{
 
 // sectorMap maps keywords to affected tickers
 var sectorMap = map[string][]string{
-	"semiconductor": {"NVDA", "AMD", "INTC", "AVGO", "QCOM", "MU", "AMAT", "LRCX", "TSMC"},
-	"export control": {"NVDA", "AMD", "INTC", "AVGO", "QCOM", "MU"},
+	"semiconductor":   {"NVDA", "AMD", "INTC", "AVGO", "QCOM", "MU", "AMAT", "LRCX", "TSMC"},
+	"export control":  {"NVDA", "AMD", "INTC", "AVGO", "QCOM", "MU"},
 	"federal reserve": {"SPY", "QQQ", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA"},
-	"interest rate": {"SPY", "QQQ", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA"},
-	"ai": {"NVDA", "AMD", "MSFT", "GOOGL", "META", "AMZN", "ORCL", "CRM"},
-	"china": {"NVDA", "AMD", "INTC", "AAPL", "TSMC"},
-	"taiwan": {"TSMC", "NVDA", "AMD", "AVGO"},
-	"capex": {"NVDA", "AMD", "MSFT", "GOOGL", "META", "AMZN"},
+	"interest rate":   {"SPY", "QQQ", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA"},
+	"ai":              {"NVDA", "AMD", "MSFT", "GOOGL", "META", "AMZN", "ORCL", "CRM"},
+	"china":           {"NVDA", "AMD", "INTC", "AAPL", "TSMC"},
+	"taiwan":          {"TSMC", "NVDA", "AMD", "AVGO"},
+	"capex":           {"NVDA", "AMD", "MSFT", "GOOGL", "META", "AMZN"},
 }
 
 type Engine struct {
-	groq *groq.Client
-	seen map[string]bool
-	fp   *gofeed.Parser
+	classifier llm.Classifier
+	seen       map[string]bool
+	fp         *gofeed.Parser
+	cache      *Cache
 }
 
-func NewEngine(groqClient *groq.Client) *Engine {
+func NewEngine(classifier llm.Classifier) *Engine {
 	return &Engine{
-		groq: groqClient,
-		seen: make(map[string]bool),
-		fp:   gofeed.NewParser(),
+		classifier: classifier,
+		seen:       make(map[string]bool),
+		fp:         gofeed.NewParser(),
+		cache:      NewCache(),
 	}
 }
+
+func (e *Engine) Cache() *Cache { return e.cache }
 
 func (e *Engine) Name() string { return string(signal.SourceMacro) }
 
 func (e *Engine) Run(ctx context.Context, q queue.Queue) error {
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
-	e.poll(q)
+	// Stagger startup by 2 minutes so macro and news engines don't burst LLM calls together
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Minute):
+	}
+	e.poll(ctx, q)
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			e.poll(q)
+			e.poll(ctx, q)
 		}
 	}
 }
 
-func (e *Engine) poll(q queue.Queue) {
+func (e *Engine) poll(ctx context.Context, q queue.Queue) {
 	for _, feedURL := range macroFeeds {
 		feed, err := e.fp.ParseURL(feedURL)
 		if err != nil {
@@ -82,11 +93,12 @@ func (e *Engine) poll(q queue.Queue) {
 			if len(tickers) == 0 {
 				continue
 			}
-			time.Sleep(3 * time.Second) // share Groq 30 RPM budget with news engine
-			dir, conf, reason, err := e.groq.Classify(text, "macro")
+			time.Sleep(3 * time.Second) // throttle alongside news engine
+			dir, conf, reason, err := e.classifier.Classify(ctx, text, "macro")
 			if err != nil || dir == "HOLD" {
 				continue
 			}
+			e.cache.Set(fmt.Sprintf("Macro signal: %s (confidence %.2f) — %s", dir, conf, reason))
 			for _, ticker := range tickers {
 				sig := signal.Signal{
 					ID:            uuid.New().String(),
