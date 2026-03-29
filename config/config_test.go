@@ -39,3 +39,12 @@ func TestLoad_EnvOverride(t *testing.T) {
 		t.Errorf("expected TelegramChatID 12345, got %d", cfg.TelegramChatID)
 	}
 }
+
+func TestLoad_GeminiAPIKey(t *testing.T) {
+	os.Setenv("GEMINI_API_KEY", "test-gemini-key")
+	defer os.Unsetenv("GEMINI_API_KEY")
+	cfg := Load()
+	if cfg.GeminiAPIKey != "test-gemini-key" {
+		t.Fatalf("expected GeminiAPIKey=test-gemini-key, got %q", cfg.GeminiAPIKey)
+	}
+}

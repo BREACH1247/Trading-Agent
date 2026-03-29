@@ -6,14 +6,16 @@ import (
 )
 
 type Config struct {
-	AlpacaAPIKey     string
-	AlpacaSecretKey  string
-	AlpacaPaper      bool
-	GroqAPIKey       string
-	FinnhubAPIKey    string
-	TelegramToken    string
-	TelegramChatID   int64
-	DBPath           string
+	AlpacaAPIKey    string
+	AlpacaSecretKey string
+	AlpacaPaper     bool
+	OllamaHost      string
+	OllamaModel     string
+	GeminiAPIKey    string
+	FinnhubAPIKey   string
+	TelegramToken   string
+	TelegramChatID  int64
+	DBPath          string
 
 	MinEdge          float64
 	MaxDrawdown      float64
@@ -32,7 +34,9 @@ func Load() *Config {
 		AlpacaAPIKey:     os.Getenv("ALPACA_API_KEY"),
 		AlpacaSecretKey:  os.Getenv("ALPACA_SECRET_KEY"),
 		AlpacaPaper:      paper,
-		GroqAPIKey:       os.Getenv("GROQ_API_KEY"),
+		OllamaHost:       getEnvOrDefault("OLLAMA_HOST", "http://127.0.0.1:11434"),
+		OllamaModel:      getEnvOrDefault("OLLAMA_MODEL", "llama3.2:3b"),
+		GeminiAPIKey:     os.Getenv("GEMINI_API_KEY"),
 		FinnhubAPIKey:    os.Getenv("FINNHUB_API_KEY"),
 		TelegramToken:    os.Getenv("TELEGRAM_TOKEN"),
 		TelegramChatID:   chatID,
