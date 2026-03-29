@@ -52,17 +52,11 @@ func NewEngine(groqClient *groq.Client, watchlist func() []string) *Engine {
 func (e *Engine) Name() string { return string(signal.SourceSocial) }
 
 func (e *Engine) Run(ctx context.Context, q queue.Queue) error {
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-	e.poll(q)
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			e.poll(q)
-		}
-	}
+	// StockTwits public API is behind Cloudflare and requires auth.
+	// Social engine is disabled until a free API is available.
+	log.Println("social: engine disabled (no free public API available)")
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func (e *Engine) poll(q queue.Queue) {

@@ -67,9 +67,13 @@ func (e *Engine) poll(q queue.Queue) {
 			continue
 		}
 		fresh := dedup(items, e.seen)
+		if len(fresh) > 3 {
+			fresh = fresh[:3] // max 3 articles per ticker per poll to stay under Groq RPM
+		}
 		for _, item := range fresh {
 			e.seen[item.ID] = true
 			text := item.Headline + ". " + item.Summary
+			time.Sleep(2 * time.Second) // 30 RPM free tier = 1 req / 2s
 			dir, conf, reason, err := e.groq.Classify(text, ticker)
 			if err != nil {
 				log.Printf("news: groq classify %s: %v", ticker, err)

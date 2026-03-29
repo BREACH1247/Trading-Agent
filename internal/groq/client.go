@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,7 +12,7 @@ import (
 )
 
 const defaultBaseURL = "https://api.groq.com/openai/v1"
-const model = "llama3-8b-8192"
+const model = "llama-3.1-8b-instant"
 
 type Client struct {
 	apiKey  string
@@ -73,12 +74,27 @@ Text: %s`, ticker, text)
 	}
 	defer resp.Body.Close()
 
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == 429 {
+		wait := 5 * time.Second
+		if ra := resp.Header.Get("Retry-After"); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil {
+				wait = time.Duration(secs+1) * time.Second
+			}
+		}
+		time.Sleep(wait)
+		return "", 0, "", fmt.Errorf("groq rate limited, retrying after %s", wait)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, "", fmt.Errorf("groq HTTP %d: %s", resp.StatusCode, string(bodyBytes))
+	}
+
 	var gr groqResponse
-	if err := json.NewDecoder(resp.Body).Decode(&gr); err != nil {
+	if err := json.Unmarshal(bodyBytes, &gr); err != nil {
 		return "", 0, "", fmt.Errorf("decode groq response: %w", err)
 	}
 	if len(gr.Choices) == 0 {
-		return "", 0, "", fmt.Errorf("empty groq response")
+		return "", 0, "", fmt.Errorf("empty groq response: %s", string(bodyBytes))
 	}
 
 	parts := strings.SplitN(gr.Choices[0].Message.Content, "|", 3)
