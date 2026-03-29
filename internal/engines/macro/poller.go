@@ -68,7 +68,11 @@ func (e *Engine) poll(q queue.Queue) {
 			log.Printf("macro: parse feed %s: %v", feedURL, err)
 			continue
 		}
-		for _, item := range feed.Items {
+		items := feed.Items
+		if len(items) > 3 {
+			items = items[:3] // cap at 3 items per feed per poll
+		}
+		for _, item := range items {
 			if e.seen[item.GUID] {
 				continue
 			}
@@ -78,6 +82,7 @@ func (e *Engine) poll(q queue.Queue) {
 			if len(tickers) == 0 {
 				continue
 			}
+			time.Sleep(3 * time.Second) // share Groq 30 RPM budget with news engine
 			dir, conf, reason, err := e.groq.Classify(text, "macro")
 			if err != nil || dir == "HOLD" {
 				continue
