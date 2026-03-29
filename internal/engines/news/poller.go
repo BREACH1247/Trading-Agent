@@ -73,7 +73,7 @@ func (e *Engine) poll(q queue.Queue) {
 		for _, item := range fresh {
 			e.seen[item.ID] = true
 			text := item.Headline + ". " + item.Summary
-			time.Sleep(2 * time.Second) // 30 RPM free tier = 1 req / 2s
+			time.Sleep(3 * time.Second) // 30 RPM free tier, stay safely under at ~20 req/min
 			dir, conf, reason, err := e.groq.Classify(text, ticker)
 			if err != nil {
 				log.Printf("news: groq classify %s: %v", ticker, err)

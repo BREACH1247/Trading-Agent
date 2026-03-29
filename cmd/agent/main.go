@@ -51,7 +51,7 @@ func main() {
 
 	// Shared active watchlist (updated by technical engine)
 	var watchlistMu sync.RWMutex
-	watchlist := technical.SP500NasdaqSymbols[:20] // seed with first 20
+	watchlist := technical.SP500NasdaqSymbols[:10] // seed with first 10 (respects Groq 30 RPM free tier)
 	getWatchlist := func() []string {
 		watchlistMu.RLock()
 		defer watchlistMu.RUnlock()
