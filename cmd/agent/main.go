@@ -12,6 +12,7 @@ import (
 	"github.com/BREACH1247/AlpacaAgent/config"
 	"github.com/BREACH1247/AlpacaAgent/internal/alert"
 	alpacaclient "github.com/BREACH1247/AlpacaAgent/internal/alpaca"
+	"github.com/BREACH1247/AlpacaAgent/internal/analyst"
 	"github.com/BREACH1247/AlpacaAgent/internal/engines/earnings"
 	"github.com/BREACH1247/AlpacaAgent/internal/engines/macro"
 	"github.com/BREACH1247/AlpacaAgent/internal/engines/news"
@@ -23,10 +24,19 @@ import (
 	"github.com/BREACH1247/AlpacaAgent/internal/queue"
 	intsignal "github.com/BREACH1247/AlpacaAgent/internal/signal"
 	"github.com/BREACH1247/AlpacaAgent/internal/store"
+	"github.com/joho/godotenv"
 )
+
+func init() {
+	// Load .env from cwd when present (no-op if missing).
+	_ = godotenv.Load()
+}
 
 func main() {
 	cfg := config.Load()
+	if cfg.AnalystEnabled && cfg.GeminiAPIKey == "" {
+		log.Fatal("ANALYST_ENABLED requires GEMINI_API_KEY")
+	}
 
 	// Store
 	db, err := store.Open(cfg.DBPath)
@@ -72,6 +82,12 @@ func main() {
 	macroEngine := macro.NewEngine(llmClassifier)
 	socialEngine := social.NewEngine(llmClassifier, getWatchlist)
 
+	macroSnapshot := func() string { return macroEngine.Cache().Get() }
+	var analystAgent *analyst.Agent
+	if cfg.AnalystEnabled {
+		analystAgent = analyst.New(cfg.GeminiAPIKey, cfg.FinnhubAPIKey, macroSnapshot)
+	}
+
 	// Meta-model
 	model := metamodel.NewModel(db)
 	trainer := metamodel.NewTrainer(db)
@@ -91,7 +107,7 @@ func main() {
 	}
 
 	// Signal processor
-	go processSignals(ctx, q, db, alpaca, model, tg, cfg)
+	go processSignals(ctx, q, db, alpaca, model, tg, cfg, analystAgent)
 
 	// Wait for interrupt
 	sigCh := make(chan os.Signal, 1)
@@ -109,6 +125,7 @@ func processSignals(
 	model *metamodel.Model,
 	tg *alert.Telegram,
 	cfg *config.Config,
+	analystAgent *analyst.Agent,
 ) {
 	// Buffer signals per ticker for meta-model aggregation
 	pending := make(map[string][]intsignal.Signal)
@@ -153,7 +170,37 @@ func processSignals(
 					continue
 				}
 
-				// Risk checks
+				dir := majorityDirection(signals)
+
+				if analystAgent != nil {
+					if !analyst.HasSourceConvergence(signals, dir, 2) {
+						log.Printf("analyst: skip %s — need ≥2 distinct sources agreeing on %s", ticker, dir)
+						continue
+					}
+					hitlMin := cfg.HITLApprovalTimeoutMin
+					if hitlMin <= 0 {
+						hitlMin = 15
+					}
+					sigCopy := append([]intsignal.Signal(nil), signals...)
+					mp := metaProb
+					d := dir
+					to := time.Duration(hitlMin) * time.Minute
+					go runAnalystTrade(ctx, runAnalystTradeArgs{
+						ticker:      ticker,
+						signals:     sigCopy,
+						metaProb:    mp,
+						majorityDir: d,
+						analyst:     analystAgent,
+						alpaca:      alpaca,
+						db:          db,
+						tg:          tg,
+						cfg:         cfg,
+						hitlTimeout: to,
+					})
+					continue
+				}
+
+				// Risk checks (legacy path when analyst/HITL disabled)
 				vix, _ := alpaca.VIX()
 				if vix > cfg.VIXHaltThreshold {
 					tg.RiskHalt(fmt.Sprintf("VIX=%.1f > %.1f", vix, cfg.VIXHaltThreshold))
@@ -183,8 +230,6 @@ func processSignals(
 					continue
 				}
 
-				// Determine direction from majority of signals
-				dir := majorityDirection(signals)
 				tg.Signal(ticker, string(dir), edge, signals[0].Reasoning)
 
 				// Execute
@@ -208,6 +253,112 @@ func processSignals(
 			}
 		}
 	}
+}
+
+type runAnalystTradeArgs struct {
+	ticker      string
+	signals     []intsignal.Signal
+	metaProb    float64
+	majorityDir intsignal.Direction
+	analyst     *analyst.Agent
+	alpaca      *alpacaclient.Client
+	db          *store.DB
+	tg          *alert.Telegram
+	cfg         *config.Config
+	hitlTimeout time.Duration
+}
+
+// runAnalystTrade runs Gemini analyst tools, HITL approval, risk checks, and execution.
+func runAnalystTrade(ctx context.Context, a runAnalystTradeArgs) {
+	rec, err := a.analyst.Analyze(ctx, a.ticker, a.signals)
+	if err != nil {
+		log.Printf("analyst %s: %v — fallback to majority", a.ticker, err)
+		rec = analyst.Recommendation{
+			Direction:  a.majorityDir,
+			Confidence: a.metaProb,
+			Thesis:     "Analyst unavailable — signal-based recommendation.",
+		}
+	}
+	if rec.Direction == intsignal.HOLD {
+		log.Printf("analyst %s: HOLD — no trade", a.ticker)
+		return
+	}
+
+	proceed, err := analyst.WaitForApproval(ctx, a.ticker, rec, a.tg, a.hitlTimeout)
+	if err != nil {
+		log.Printf("hitl %s: %v (continuing to risk checks)", a.ticker, err)
+	}
+	if !proceed {
+		log.Printf("hitl %s: user rejected", a.ticker)
+		return
+	}
+
+	vix, _ := a.alpaca.VIX()
+	if vix > a.cfg.VIXHaltThreshold {
+		a.tg.RiskHalt(fmt.Sprintf("VIX=%.1f > %.1f", vix, a.cfg.VIXHaltThreshold))
+		return
+	}
+	drawdown, _ := a.alpaca.DailyPnLPct()
+	if drawdown < -a.cfg.MaxDrawdown {
+		a.tg.RiskHalt(fmt.Sprintf("daily drawdown %.1f%% exceeded", drawdown*100))
+		return
+	}
+	openPositions, _ := a.alpaca.OpenPositionCount()
+	if openPositions >= a.cfg.MaxPositions {
+		return
+	}
+	positionPct, _ := a.alpaca.PositionSizePct(a.ticker)
+	if positionPct >= a.cfg.MaxPositionPct && rec.Direction == intsignal.BUY {
+		return
+	}
+
+	edge := a.metaProb - 0.50
+	portfolioValue, _ := a.alpaca.PortfolioValue()
+	size := pipeline.KellySize(edge, 1.0, a.cfg.KellyFraction, portfolioValue)
+
+	switch rec.Direction {
+	case intsignal.BUY:
+		if size < 1.0 {
+			return
+		}
+		a.tg.Signal(a.ticker, string(rec.Direction), edge, rec.Thesis)
+		order, err := a.alpaca.PlaceBuyOrder(a.ticker, size)
+		if err != nil {
+			log.Printf("buy order %s: %v", a.ticker, err)
+			return
+		}
+		price, _ := a.alpaca.GetLatestPrice(a.ticker)
+		a.tg.Trade(a.ticker, "BUY", size, price)
+		log.Printf("bought %s order=%s", a.ticker, order.ID)
+	case intsignal.SELL:
+		a.tg.Signal(a.ticker, string(rec.Direction), edge, rec.Thesis)
+		order, err := a.alpaca.PlaceSellOrder(a.ticker)
+		if err != nil {
+			log.Printf("sell order %s: %v", a.ticker, err)
+			return
+		}
+		price, _ := a.alpaca.GetLatestPrice(a.ticker)
+		a.tg.Trade(a.ticker, "SELL", 0, price)
+		log.Printf("sold %s order=%s", a.ticker, order.ID)
+		size = 0
+	default:
+		return
+	}
+
+	for _, sig := range a.signals {
+		sig.MetaProb = a.metaProb
+		sig.KellySize = size
+		_ = a.db.InsertSignal(sig)
+	}
+}
+
+// countSources returns the number of distinct engine sources in a signal slice.
+func countSources(signals []intsignal.Signal) int {
+	seen := make(map[intsignal.Source]bool)
+	for _, s := range signals {
+		seen[s.Source] = true
+	}
+	return len(seen)
 }
 
 func majorityDirection(signals []intsignal.Signal) intsignal.Direction {
