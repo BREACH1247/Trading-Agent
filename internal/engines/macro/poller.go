@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"strings"
 	"time"
 
@@ -17,7 +18,8 @@ import (
 var macroFeeds = []string{
 	"https://feeds.a.dj.com/rss/RSSMarketsMain.xml",
 	"https://www.federalreserve.gov/feeds/press_all.xml",
-	"https://www.semiconductors.org/rss/",
+	// SIA /semiconductors.org feeds redirect non-browser clients to HTML; EE Times is reliable chip-industry RSS.
+	"https://www.eetimes.com/feed/",
 }
 
 // sectorMap maps keywords to affected tickers
@@ -40,10 +42,13 @@ type Engine struct {
 }
 
 func NewEngine(classifier llm.Classifier) *Engine {
+	fp := gofeed.NewParser()
+	fp.UserAgent = "Mozilla/5.0 (compatible; AlpacaAgent/1.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+	fp.Client = &http.Client{Timeout: 45 * time.Second}
 	return &Engine{
 		classifier: classifier,
 		seen:       make(map[string]bool),
-		fp:         gofeed.NewParser(),
+		fp:         fp,
 		cache:      NewCache(),
 	}
 }
@@ -53,7 +58,7 @@ func (e *Engine) Cache() *Cache { return e.cache }
 func (e *Engine) Name() string { return string(signal.SourceMacro) }
 
 func (e *Engine) Run(ctx context.Context, q queue.Queue) error {
-	ticker := time.NewTicker(30 * time.Minute)
+	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 	// Stagger startup by 2 minutes so macro and news engines don't burst LLM calls together
 	select {

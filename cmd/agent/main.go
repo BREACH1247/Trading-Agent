@@ -129,7 +129,7 @@ func processSignals(
 ) {
 	// Buffer signals per ticker for meta-model aggregation
 	pending := make(map[string][]intsignal.Signal)
-	flush := time.NewTicker(2 * time.Minute)
+	flush := time.NewTicker(7 * time.Minute)
 	defer flush.Stop()
 	sigCh := q.Subscribe() // capture channel once — do not call Subscribe() in the loop
 
@@ -165,11 +165,6 @@ func processSignals(
 					continue
 				}
 
-				edge := metaProb - 0.50
-				if edge < cfg.MinEdge {
-					continue
-				}
-
 				dir := majorityDirection(signals)
 
 				if analystAgent != nil {
@@ -197,6 +192,12 @@ func processSignals(
 						cfg:         cfg,
 						hitlTimeout: to,
 					})
+					continue
+				}
+
+				// Legacy path (analyst disabled): apply edge filter and execute directly.
+				edge := metaProb - 0.50
+				if edge < cfg.MinEdge {
 					continue
 				}
 
