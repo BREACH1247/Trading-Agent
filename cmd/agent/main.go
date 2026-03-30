@@ -313,7 +313,7 @@ func runAnalystTrade(ctx context.Context, a runAnalystTradeArgs) {
 		return
 	}
 
-	edge := a.metaProb - 0.50
+	edge := rec.Confidence - 0.50 // use analyst confidence for sizing; meta-model has no history on cold start
 	portfolioValue, _ := a.alpaca.PortfolioValue()
 	size := pipeline.KellySize(edge, 1.0, a.cfg.KellyFraction, portfolioValue)
 
