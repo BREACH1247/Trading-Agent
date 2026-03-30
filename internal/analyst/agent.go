@@ -17,6 +17,8 @@ import (
 
 	adkagent "google.golang.org/adk/agent"
 
+	"github.com/google/uuid"
+
 	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
@@ -119,9 +121,10 @@ func (a *Agent) Analyze(ctx context.Context, ticker string, signals []signal.Sig
 	}
 
 	r, err := runner.New(runner.Config{
-		AppName:        "probo-agent",
-		Agent:          llmAgent,
-		SessionService: session.InMemoryService(),
+		AppName:           "probo-agent",
+		Agent:             llmAgent,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
 	})
 	if err != nil {
 		return Recommendation{}, fmt.Errorf("create runner: %w", err)
@@ -132,7 +135,8 @@ func (a *Agent) Analyze(ctx context.Context, ticker string, signals []signal.Sig
 		ticker, summarizeSignals(signals),
 	), "user")
 
-	sessionID := fmt.Sprintf("analyst-%s", ticker)
+	// Unique session per Analyze call so concurrent runs for the same ticker do not share ADK state.
+	sessionID := fmt.Sprintf("analyst-%s-%s", ticker, uuid.NewString())
 	var finalText string
 	for event, err := range r.Run(ctx, "trader", sessionID, userMsg, adkagent.RunConfig{}) {
 		if err != nil {
@@ -178,8 +182,20 @@ func parseRecommendation(content string) (Recommendation, error) {
 	if err != nil {
 		return Recommendation{}, fmt.Errorf("parse confidence: %w", err)
 	}
+	dirStr := strings.ToUpper(strings.TrimSpace(parts[0]))
+	var dir signal.Direction
+	switch dirStr {
+	case string(signal.BUY):
+		dir = signal.BUY
+	case string(signal.SELL):
+		dir = signal.SELL
+	case string(signal.HOLD):
+		dir = signal.HOLD
+	default:
+		return Recommendation{}, fmt.Errorf("invalid direction %q (want BUY, SELL, or HOLD)", dirStr)
+	}
 	return Recommendation{
-		Direction:  signal.Direction(strings.TrimSpace(parts[0])),
+		Direction:  dir,
 		Confidence: conf,
 		Thesis:     strings.TrimSpace(parts[2]),
 	}, nil
