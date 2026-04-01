@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
 func TestDB_InsertAndQuerySignal(t *testing.T) {

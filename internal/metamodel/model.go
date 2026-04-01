@@ -1,8 +1,8 @@
 package metamodel
 
 import (
-	"github.com/BREACH1247/ProboAgent/internal/signal"
-	"github.com/BREACH1247/ProboAgent/internal/store"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/store"
 )
 
 const defaultWeight = 0.20

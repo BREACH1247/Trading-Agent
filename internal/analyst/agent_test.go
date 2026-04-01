@@ -53,6 +53,13 @@ func TestParseRecommendation_Invalid(t *testing.T) {
 	}
 }
 
+func TestParseRecommendation_InvalidDirection(t *testing.T) {
+	_, err := parseRecommendation("LONG|0.5|unsupported direction")
+	if err == nil {
+		t.Fatal("expected error for invalid direction")
+	}
+}
+
 // TestAnalyze_Integration calls the real Gemini API. Skip if key is not set.
 func TestAnalyze_Integration(t *testing.T) {
 	key := os.Getenv("GEMINI_API_KEY")

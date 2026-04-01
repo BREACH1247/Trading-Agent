@@ -7,7 +7,7 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
 //go:embed schema.sql

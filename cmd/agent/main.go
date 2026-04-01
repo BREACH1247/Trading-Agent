@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	stdlog "log"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"time"
+
+	clog "github.com/charmbracelet/log"
+	"github.com/muesli/termenv"
 
 	"github.com/BREACH1247/AlpacaAgent/config"
 	"github.com/BREACH1247/AlpacaAgent/internal/alert"
@@ -27,21 +31,63 @@ import (
 	"github.com/joho/godotenv"
 )
 
+// charmWriter adapts stdlib log output to the charm logger.
+type charmWriter struct{}
+
+func (charmWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimRight(string(p), "\n")
+	if msg != "" {
+		logger.Info(msg)
+	}
+	return len(p), nil
+}
+
+// logger is the package-level charm logger used throughout main.
+// CLICOLOR_FORCE=1 or NO_COLOR absent → charmbracelet emits ANSI colors.
+var logger = func() *clog.Logger {
+	l := clog.NewWithOptions(os.Stderr, clog.Options{
+		ReportTimestamp: true,
+		TimeFormat:      "15:04:05",
+		Level:           clog.InfoLevel,
+	})
+	// Force colors on even when stderr is not a TTY (e.g. Docker / systemd).
+	if os.Getenv("NO_COLOR") == "" {
+		l.SetColorProfile(termenv.TrueColor)
+	}
+	return l
+}()
+
 func init() {
 	// Load .env from cwd when present (no-op if missing).
 	_ = godotenv.Load()
+
+	// Redirect stdlib log (used by engine packages) → charm.
+	stdlog.SetOutput(&charmWriter{})
+	stdlog.SetFlags(0)
 }
 
 func main() {
 	cfg := config.Load()
 	if cfg.AnalystEnabled && cfg.GeminiAPIKey == "" {
-		log.Fatal("ANALYST_ENABLED requires GEMINI_API_KEY")
+		logger.Fatal("ANALYST_ENABLED requires GEMINI_API_KEY")
 	}
+
+	paper := "live"
+	if cfg.AlpacaPaper {
+		paper = "paper"
+	}
+	logger.Info("probo-agent starting",
+		"mode", paper,
+		"analyst", cfg.AnalystEnabled,
+		"min_edge", cfg.MinEdge,
+		"vix_halt", cfg.VIXHaltThreshold,
+		"flush", "7m",
+	)
 
 	// Store
 	db, err := store.Open(cfg.DBPath)
 	if err != nil {
-		log.Fatalf("store: %v", err)
+		logger.Fatal("store open failed", "err", err)
 	}
 	defer db.Close()
 
@@ -49,7 +95,7 @@ func main() {
 	alpaca := alpacaclient.NewClient(cfg.AlpacaAPIKey, cfg.AlpacaSecretKey, cfg.AlpacaPaper)
 	llmClassifier, err := llmwire.NewClassifier(cfg)
 	if err != nil {
-		log.Fatalf("llm: %v", err)
+		logger.Fatal("llm init failed", "err", err)
 	}
 
 	// Context for graceful shutdown
@@ -59,7 +105,7 @@ func main() {
 	// Telegram
 	tg, err := alert.NewTelegram(ctx, cfg.TelegramToken, cfg.TelegramChatID)
 	if err != nil {
-		log.Fatalf("telegram: %v", err)
+		logger.Fatal("telegram init failed", "err", err)
 	}
 
 	// Queue
@@ -80,12 +126,13 @@ func main() {
 	newsEngine := news.NewEngine(cfg.FinnhubAPIKey, llmClassifier, getWatchlist)
 	earningsEngine := earnings.NewEngine(cfg.FinnhubAPIKey)
 	macroEngine := macro.NewEngine(llmClassifier)
-	socialEngine := social.NewEngine(llmClassifier, getWatchlist)
+	socialEngine := social.NewEngine(cfg.FinnhubAPIKey, getWatchlist)
 
 	macroSnapshot := func() string { return macroEngine.Cache().Get() }
 	var analystAgent *analyst.Agent
 	if cfg.AnalystEnabled {
 		analystAgent = analyst.New(cfg.GeminiAPIKey, cfg.FinnhubAPIKey, macroSnapshot)
+		logger.Info("analyst enabled", "model", "gemini-2.0-flash", "hitl_timeout", fmt.Sprintf("%dm", cfg.HITLApprovalTimeoutMin))
 	}
 
 	// Meta-model
@@ -99,9 +146,10 @@ func main() {
 		Name() string
 	}{techEngine, newsEngine, earningsEngine, macroEngine, socialEngine} {
 		e := eng
+		logger.Info("engine starting", "name", e.Name())
 		go func() {
 			if err := e.Run(ctx, q); err != nil && ctx.Err() == nil {
-				log.Printf("engine %s stopped: %v", e.Name(), err)
+				logger.Error("engine stopped", "name", e.Name(), "err", err)
 			}
 		}()
 	}
@@ -113,7 +161,7 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
 	<-sigCh
-	log.Println("shutting down...")
+	logger.Info("shutting down — waiting for goroutines...")
 	cancel()
 }
 
@@ -150,9 +198,22 @@ func processSignals(
 			if !pipeline.PassesEdgeFilter(sig, cfg.MinEdge) {
 				continue
 			}
+			logger.Info("signal",
+				"ticker", sig.Ticker,
+				"src", sig.Source,
+				"dir", sig.Direction,
+				"conf", fmt.Sprintf("%.2f", sig.RawConfidence),
+				"edge", fmt.Sprintf("%+.3f", sig.Edge),
+			)
 			pending[sig.Ticker] = append(pending[sig.Ticker], sig)
 
 		case <-flush.C:
+			if len(pending) == 0 {
+				continue
+			}
+			logger.Info("flush", "tickers", len(pending))
+
+			analystIdx := 0
 			for ticker, signals := range pending {
 				delete(pending, ticker)
 				if len(signals) == 0 {
@@ -161,7 +222,7 @@ func processSignals(
 
 				metaProb, err := model.Combine(signals)
 				if err != nil {
-					log.Printf("meta-model combine: %v", err)
+					logger.Error("meta-model combine", "ticker", ticker, "err", err)
 					continue
 				}
 
@@ -169,7 +230,12 @@ func processSignals(
 
 				if analystAgent != nil {
 					if !analyst.HasSourceConvergence(signals, dir, 2) {
-						log.Printf("analyst: skip %s — need ≥2 distinct sources agreeing on %s", ticker, dir)
+						logger.Debug("convergence skip",
+							"ticker", ticker,
+							"need", 2,
+							"got", analyst.DistinctSourcesForDirection(signals, dir),
+							"dir", dir,
+						)
 						continue
 					}
 					hitlMin := cfg.HITLApprovalTimeoutMin
@@ -180,18 +246,35 @@ func processSignals(
 					mp := metaProb
 					d := dir
 					to := time.Duration(hitlMin) * time.Minute
-					go runAnalystTrade(ctx, runAnalystTradeArgs{
-						ticker:      ticker,
-						signals:     sigCopy,
-						metaProb:    mp,
-						majorityDir: d,
-						analyst:     analystAgent,
-						alpaca:      alpaca,
-						db:          db,
-						tg:          tg,
-						cfg:         cfg,
-						hitlTimeout: to,
-					})
+					delay := time.Duration(analystIdx) * 13 * time.Second // 13s apart → ≤5/min free tier
+					analystIdx++
+					logger.Info("analyst queued",
+						"ticker", ticker,
+						"sources", countSources(signals),
+						"dir", dir,
+						"delay", delay,
+					)
+					go func() {
+						if delay > 0 {
+							select {
+							case <-ctx.Done():
+								return
+							case <-time.After(delay):
+							}
+						}
+						runAnalystTrade(ctx, runAnalystTradeArgs{
+							ticker:      ticker,
+							signals:     sigCopy,
+							metaProb:    mp,
+							majorityDir: d,
+							analyst:     analystAgent,
+							alpaca:      alpaca,
+							db:          db,
+							tg:          tg,
+							cfg:         cfg,
+							hitlTimeout: to,
+						})
+					}()
 					continue
 				}
 
@@ -204,23 +287,27 @@ func processSignals(
 				// Risk checks (legacy path when analyst/HITL disabled)
 				vix, _ := alpaca.VIX()
 				if vix > cfg.VIXHaltThreshold {
+					logger.Warn("risk halt", "reason", "VIX", "vix", fmt.Sprintf("%.1f", vix), "threshold", cfg.VIXHaltThreshold)
 					tg.RiskHalt(fmt.Sprintf("VIX=%.1f > %.1f", vix, cfg.VIXHaltThreshold))
 					continue
 				}
 
 				drawdown, _ := alpaca.DailyPnLPct()
 				if drawdown < -cfg.MaxDrawdown {
+					logger.Warn("risk halt", "reason", "drawdown", "pct", fmt.Sprintf("%.1f%%", drawdown*100))
 					tg.RiskHalt(fmt.Sprintf("daily drawdown %.1f%% exceeded", drawdown*100))
 					continue
 				}
 
 				openPositions, _ := alpaca.OpenPositionCount()
 				if openPositions >= cfg.MaxPositions {
+					logger.Warn("risk skip", "reason", "max positions", "open", openPositions)
 					continue
 				}
 
 				positionPct, _ := alpaca.PositionSizePct(ticker)
 				if positionPct >= cfg.MaxPositionPct {
+					logger.Warn("risk skip", "reason", "position size", "ticker", ticker, "pct", fmt.Sprintf("%.1f%%", positionPct*100))
 					continue
 				}
 
@@ -228,6 +315,7 @@ func processSignals(
 				portfolioValue, _ := alpaca.PortfolioValue()
 				size := pipeline.KellySize(edge, 1.0, cfg.KellyFraction, portfolioValue)
 				if size < 1.0 {
+					logger.Debug("kelly skip", "ticker", ticker, "size", fmt.Sprintf("%.2f", size))
 					continue
 				}
 
@@ -237,12 +325,17 @@ func processSignals(
 				if dir == intsignal.BUY {
 					order, err := alpaca.PlaceBuyOrder(ticker, size)
 					if err != nil {
-						log.Printf("buy order %s: %v", ticker, err)
+						logger.Error("buy order failed", "ticker", ticker, "err", err)
 						continue
 					}
 					price, _ := alpaca.GetLatestPrice(ticker)
+					logger.Info("trade BUY",
+						"ticker", ticker,
+						"shares", fmt.Sprintf("%.2f", size),
+						"price", fmt.Sprintf("$%.2f", price),
+						"order", order.ID,
+					)
 					tg.Trade(ticker, "BUY", size, price)
-					log.Printf("bought %s order=%s", ticker, order.ID)
 				}
 
 				// Store signal
@@ -271,45 +364,63 @@ type runAnalystTradeArgs struct {
 
 // runAnalystTrade runs Gemini analyst tools, HITL approval, risk checks, and execution.
 func runAnalystTrade(ctx context.Context, a runAnalystTradeArgs) {
+	logger.Info("analyst calling", "ticker", a.ticker)
 	rec, err := a.analyst.Analyze(ctx, a.ticker, a.signals)
 	if err != nil {
-		log.Printf("analyst %s: %v — fallback to majority", a.ticker, err)
+		logger.Error("analyst failed — fallback", "ticker", a.ticker, "err", err)
 		rec = analyst.Recommendation{
 			Direction:  a.majorityDir,
 			Confidence: a.metaProb,
 			Thesis:     "Analyst unavailable — signal-based recommendation.",
 		}
+	} else {
+		logger.Info("analyst rec",
+			"ticker", a.ticker,
+			"dir", rec.Direction,
+			"conf", fmt.Sprintf("%.2f", rec.Confidence),
+			"thesis", rec.Thesis,
+		)
 	}
+
 	if rec.Direction == intsignal.HOLD {
-		log.Printf("analyst %s: HOLD — no trade", a.ticker)
+		logger.Info("analyst HOLD — no trade", "ticker", a.ticker)
 		return
 	}
 
 	proceed, err := analyst.WaitForApproval(ctx, a.ticker, rec, a.tg, a.hitlTimeout)
 	if err != nil {
-		log.Printf("hitl %s: %v (continuing to risk checks)", a.ticker, err)
+		logger.Warn("hitl error — continuing", "ticker", a.ticker, "err", err)
 	}
 	if !proceed {
-		log.Printf("hitl %s: user rejected", a.ticker)
+		logger.Warn("hitl rejected", "ticker", a.ticker)
 		return
 	}
+	logger.Info("hitl approved", "ticker", a.ticker)
 
 	vix, _ := a.alpaca.VIX()
 	if vix > a.cfg.VIXHaltThreshold {
+		logger.Warn("risk halt", "reason", "VIX", "vix", fmt.Sprintf("%.1f", vix), "threshold", a.cfg.VIXHaltThreshold)
 		a.tg.RiskHalt(fmt.Sprintf("VIX=%.1f > %.1f", vix, a.cfg.VIXHaltThreshold))
 		return
 	}
 	drawdown, _ := a.alpaca.DailyPnLPct()
 	if drawdown < -a.cfg.MaxDrawdown {
+		logger.Warn("risk halt", "reason", "drawdown", "pct", fmt.Sprintf("%.1f%%", drawdown*100))
 		a.tg.RiskHalt(fmt.Sprintf("daily drawdown %.1f%% exceeded", drawdown*100))
 		return
 	}
 	openPositions, _ := a.alpaca.OpenPositionCount()
 	if openPositions >= a.cfg.MaxPositions {
+		logger.Warn("risk skip", "reason", "max positions", "open", openPositions)
 		return
 	}
 	positionPct, _ := a.alpaca.PositionSizePct(a.ticker)
 	if positionPct >= a.cfg.MaxPositionPct && rec.Direction == intsignal.BUY {
+		logger.Warn("risk skip", "reason", "position size", "ticker", a.ticker, "pct", fmt.Sprintf("%.1f%%", positionPct*100))
+		return
+	}
+	if rec.Direction == intsignal.SELL && positionPct == 0 {
+		logger.Info("SELL skip — no position held", "ticker", a.ticker)
 		return
 	}
 
@@ -320,28 +431,40 @@ func runAnalystTrade(ctx context.Context, a runAnalystTradeArgs) {
 	switch rec.Direction {
 	case intsignal.BUY:
 		if size < 1.0 {
+			logger.Debug("kelly skip", "ticker", a.ticker, "size", fmt.Sprintf("%.2f", size))
 			return
 		}
 		a.tg.Signal(a.ticker, string(rec.Direction), edge, rec.Thesis)
 		order, err := a.alpaca.PlaceBuyOrder(a.ticker, size)
 		if err != nil {
-			log.Printf("buy order %s: %v", a.ticker, err)
+			logger.Error("buy order failed", "ticker", a.ticker, "err", err)
 			return
 		}
 		price, _ := a.alpaca.GetLatestPrice(a.ticker)
+		logger.Info("trade BUY",
+			"ticker", a.ticker,
+			"shares", fmt.Sprintf("%.2f", size),
+			"price", fmt.Sprintf("$%.2f", price),
+			"order", order.ID,
+		)
 		a.tg.Trade(a.ticker, "BUY", size, price)
-		log.Printf("bought %s order=%s", a.ticker, order.ID)
+
 	case intsignal.SELL:
 		a.tg.Signal(a.ticker, string(rec.Direction), edge, rec.Thesis)
 		order, err := a.alpaca.PlaceSellOrder(a.ticker)
 		if err != nil {
-			log.Printf("sell order %s: %v", a.ticker, err)
+			logger.Error("sell order failed", "ticker", a.ticker, "err", err)
 			return
 		}
 		price, _ := a.alpaca.GetLatestPrice(a.ticker)
+		logger.Info("trade SELL",
+			"ticker", a.ticker,
+			"price", fmt.Sprintf("$%.2f", price),
+			"order", order.ID,
+		)
 		a.tg.Trade(a.ticker, "SELL", 0, price)
-		log.Printf("sold %s order=%s", a.ticker, order.ID)
 		size = 0
+
 	default:
 		return
 	}

@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/BREACH1247/ProboAgent/internal/groq"
-	"github.com/BREACH1247/ProboAgent/internal/queue"
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/llm"
+	"github.com/BREACH1247/AlpacaAgent/internal/queue"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 	"github.com/google/uuid"
 )
 
@@ -27,16 +27,16 @@ type newsItem struct {
 
 type Engine struct {
 	finnhubKey string
-	groq       *groq.Client
+	classifier llm.Classifier
 	httpClient *http.Client
 	seen       map[int64]bool
 	watchlist  func() []string // returns current active tickers
 }
 
-func NewEngine(finnhubKey string, groqClient *groq.Client, watchlist func() []string) *Engine {
+func NewEngine(finnhubKey string, classifier llm.Classifier, watchlist func() []string) *Engine {
 	return &Engine{
 		finnhubKey: finnhubKey,
-		groq:       groqClient,
+		classifier: classifier,
 		httpClient: &http.Client{Timeout: 10 * time.Second},
 		seen:       make(map[int64]bool),
 		watchlist:  watchlist,
@@ -48,18 +48,18 @@ func (e *Engine) Name() string { return string(signal.SourceNews) }
 func (e *Engine) Run(ctx context.Context, q queue.Queue) error {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
-	e.poll(q)
+	e.poll(ctx, q)
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			e.poll(q)
+			e.poll(ctx, q)
 		}
 	}
 }
 
-func (e *Engine) poll(q queue.Queue) {
+func (e *Engine) poll(ctx context.Context, q queue.Queue) {
 	for _, ticker := range e.watchlist() {
 		items, err := fetchNews(finnhubNewsURL, ticker, e.finnhubKey)
 		if err != nil {
@@ -68,15 +68,15 @@ func (e *Engine) poll(q queue.Queue) {
 		}
 		fresh := dedup(items, e.seen)
 		if len(fresh) > 3 {
-			fresh = fresh[:3] // max 3 articles per ticker per poll to stay under Groq RPM
+			fresh = fresh[:3] // max 3 articles per ticker per poll (rate / latency)
 		}
 		for _, item := range fresh {
 			e.seen[item.ID] = true
 			text := item.Headline + ". " + item.Summary
-			time.Sleep(3 * time.Second) // 30 RPM free tier, stay safely under at ~20 req/min
-			dir, conf, reason, err := e.groq.Classify(text, ticker)
+			time.Sleep(3 * time.Second) // throttle successive local LLM calls
+			dir, conf, reason, err := e.classifier.Classify(ctx, text, ticker)
 			if err != nil {
-				log.Printf("news: groq classify %s: %v", ticker, err)
+				log.Printf("news: llm classify %s: %v", ticker, err)
 				continue
 			}
 			if dir == "HOLD" {

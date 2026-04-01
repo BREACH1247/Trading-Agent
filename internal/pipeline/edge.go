@@ -1,7 +1,7 @@
 package pipeline
 
 import (
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
 // calibrate adjusts a signal's raw confidence by the engine's historical accuracy.

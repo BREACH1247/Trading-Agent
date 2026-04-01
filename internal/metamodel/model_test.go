@@ -3,7 +3,7 @@ package metamodel
 import (
 	"testing"
 
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
 func TestCombine_WeightedAverage(t *testing.T) {

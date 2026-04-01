@@ -3,7 +3,7 @@ package pipeline
 import (
 	"testing"
 
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
 func TestCalibrate_ScalesConfidence(t *testing.T) {

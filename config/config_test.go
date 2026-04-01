@@ -8,6 +8,8 @@ import (
 func TestLoad_Defaults(t *testing.T) {
 	os.Unsetenv("MIN_EDGE")
 	os.Unsetenv("MAX_DRAWDOWN")
+	os.Unsetenv("ANALYST_ENABLED")
+	os.Unsetenv("ANALYST_APPROVAL_TIMEOUT_MINUTES")
 	cfg := Load()
 	if cfg.MinEdge != 0.15 {
 		t.Errorf("expected MinEdge 0.15, got %f", cfg.MinEdge)
@@ -23,6 +25,12 @@ func TestLoad_Defaults(t *testing.T) {
 	}
 	if cfg.AlpacaPaper != true {
 		t.Errorf("expected AlpacaPaper true by default")
+	}
+	if cfg.AnalystEnabled {
+		t.Errorf("expected AnalystEnabled false by default")
+	}
+	if cfg.HITLApprovalTimeoutMin != 15 {
+		t.Errorf("expected default HITL timeout 15, got %d", cfg.HITLApprovalTimeoutMin)
 	}
 }
 
@@ -46,5 +54,19 @@ func TestLoad_GeminiAPIKey(t *testing.T) {
 	cfg := Load()
 	if cfg.GeminiAPIKey != "test-gemini-key" {
 		t.Fatalf("expected GeminiAPIKey=test-gemini-key, got %q", cfg.GeminiAPIKey)
+	}
+}
+
+func TestLoad_AnalystHITL(t *testing.T) {
+	os.Setenv("ANALYST_ENABLED", "true")
+	os.Setenv("ANALYST_APPROVAL_TIMEOUT_MINUTES", "7")
+	defer os.Unsetenv("ANALYST_ENABLED")
+	defer os.Unsetenv("ANALYST_APPROVAL_TIMEOUT_MINUTES")
+	cfg := Load()
+	if !cfg.AnalystEnabled {
+		t.Fatal("expected AnalystEnabled")
+	}
+	if cfg.HITLApprovalTimeoutMin != 7 {
+		t.Fatalf("expected HITLApprovalTimeoutMin 7, got %d", cfg.HITLApprovalTimeoutMin)
 	}
 }

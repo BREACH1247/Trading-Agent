@@ -6,9 +6,9 @@ import (
 	"log"
 	"time"
 
-	alpacaclient "github.com/BREACH1247/ProboAgent/internal/alpaca"
-	"github.com/BREACH1247/ProboAgent/internal/queue"
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	alpacaclient "github.com/BREACH1247/AlpacaAgent/internal/alpaca"
+	"github.com/BREACH1247/AlpacaAgent/internal/queue"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 	"github.com/google/uuid"
 )
 

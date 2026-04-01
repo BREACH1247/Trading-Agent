@@ -3,7 +3,7 @@ package engines
 import (
 	"context"
 
-	"github.com/BREACH1247/ProboAgent/internal/queue"
+	"github.com/BREACH1247/AlpacaAgent/internal/queue"
 )
 
 // Engine is implemented by every signal source.

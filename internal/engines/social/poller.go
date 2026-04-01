@@ -5,45 +5,46 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"time"
 
-	"github.com/BREACH1247/ProboAgent/internal/groq"
-	"github.com/BREACH1247/ProboAgent/internal/queue"
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/queue"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 	"github.com/google/uuid"
 )
 
 const (
-	stocktwitsBaseURL  = "https://api.stocktwits.com/api/2/streams/symbol"
-	bullishThreshold   = 5 // min bullish messages to fire a BUY signal
-	bearishThreshold   = 5 // min bearish messages to fire a SELL signal
-	pollInterval       = 30 * time.Minute
+	finnhubSentimentURL = "https://finnhub.io/api/v1/news-sentiment"
+	pollInterval        = 30 * time.Minute
+
+	// Minimum bullish/bearish percent to fire a signal.
+	sentimentThreshold = 0.60
+	// Minimum buzz ratio (articles this week vs weekly average) to confirm conviction.
+	minBuzz = 1.0
 )
 
-type stocktwitsMessage struct {
-	Body     string `json:"body"`
-	Entities struct {
-		Sentiment *struct {
-			Basic string `json:"basic"` // "Bullish" or "Bearish"
-		} `json:"sentiment"`
-	} `json:"entities"`
-}
-
-type stocktwitsResponse struct {
-	Messages []stocktwitsMessage `json:"messages"`
+type finnhubSentimentResponse struct {
+	Buzz struct {
+		ArticlesInLastWeek int     `json:"articlesInLastWeek"`
+		Buzz               float64 `json:"buzz"`
+		WeeklyAverage      float64 `json:"weeklyAverage"`
+	} `json:"buzz"`
+	Sentiment struct {
+		BullishPercent float64 `json:"bullishPercent"`
+		BearishPercent float64 `json:"bearishPercent"`
+	} `json:"sentiment"`
+	Symbol string `json:"symbol"`
 }
 
 type Engine struct {
-	groq       *groq.Client
+	finnhubKey string
 	httpClient *http.Client
 	watchlist  func() []string
 }
 
-func NewEngine(groqClient *groq.Client, watchlist func() []string) *Engine {
+func NewEngine(finnhubKey string, watchlist func() []string) *Engine {
 	return &Engine{
-		groq:       groqClient,
+		finnhubKey: finnhubKey,
 		httpClient: &http.Client{Timeout: 10 * time.Second},
 		watchlist:  watchlist,
 	}
@@ -52,96 +53,94 @@ func NewEngine(groqClient *groq.Client, watchlist func() []string) *Engine {
 func (e *Engine) Name() string { return string(signal.SourceSocial) }
 
 func (e *Engine) Run(ctx context.Context, q queue.Queue) error {
-	// StockTwits public API is behind Cloudflare and requires auth.
-	// Social engine is disabled until a free API is available.
-	log.Println("social: engine disabled (no free public API available)")
+	// Finnhub news-sentiment endpoint requires a premium plan.
+	// Social engine is disabled until a free sentiment source is available.
+	log.Println("social: engine disabled (Finnhub news-sentiment requires premium)")
 	<-ctx.Done()
 	return ctx.Err()
 }
 
-func (e *Engine) poll(q queue.Queue) {
-	for _, ticker := range e.watchlist() {
-		messages, err := fetchStocktwitsMessages(stocktwitsBaseURL, ticker)
+func (e *Engine) poll(ctx context.Context, q queue.Queue) {
+	tickers := e.watchlist()
+	for _, sym := range tickers {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		resp, err := e.fetchSentiment(sym)
 		if err != nil {
-			log.Printf("social: stocktwits %s: %v", ticker, err)
+			log.Printf("social: finnhub sentiment %s: %v", sym, err)
+			time.Sleep(2 * time.Second)
 			continue
 		}
-		bullish, bearish := countSentiment(messages)
-
-		sig, ok := sentimentSignal(ticker, bullish, bearish)
+		sig, ok := toSignal(resp)
 		if !ok {
+			time.Sleep(time.Second)
 			continue
 		}
 		if err := q.Publish(sig); err != nil {
-			log.Printf("social: publish: %v", err)
+			log.Printf("social: publish %s: %v", sym, err)
 		}
+		time.Sleep(2 * time.Second) // stay well under 60 req/min
 	}
 }
 
-func fetchStocktwitsMessages(baseURL, ticker string) ([]stocktwitsMessage, error) {
-	url := fmt.Sprintf("%s/%s.json", baseURL, ticker)
+func (e *Engine) fetchSentiment(symbol string) (finnhubSentimentResponse, error) {
+	url := fmt.Sprintf("%s?symbol=%s&token=%s", finnhubSentimentURL, symbol, e.finnhubKey)
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
-		return nil, err
+		return finnhubSentimentResponse{}, err
 	}
-	req.Header.Set("User-Agent", "probo-agent/1.0")
-
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return finnhubSentimentResponse{}, err
 	}
 	defer resp.Body.Close()
-
-	var r stocktwitsResponse
+	if resp.StatusCode != http.StatusOK {
+		return finnhubSentimentResponse{}, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	var r finnhubSentimentResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return nil, err
+		return finnhubSentimentResponse{}, err
 	}
-	return r.Messages, nil
+	return r, nil
 }
 
-func countSentiment(messages []stocktwitsMessage) (bullish, bearish int) {
-	for _, m := range messages {
-		if m.Entities.Sentiment == nil {
-			continue
-		}
-		switch m.Entities.Sentiment.Basic {
-		case "Bullish":
-			bullish++
-		case "Bearish":
-			bearish++
-		}
+// toSignal converts a Finnhub sentiment response into a trading signal.
+// Returns false when sentiment is neutral or buzz is too low to be meaningful.
+func toSignal(r finnhubSentimentResponse) (signal.Signal, bool) {
+	if r.Buzz.Buzz < minBuzz {
+		return signal.Signal{}, false // not enough article activity
 	}
-	return
-}
 
-// sentimentSignal fires BUY on bullish majority, SELL on bearish majority.
-func sentimentSignal(ticker string, bullish, bearish int) (signal.Signal, bool) {
-	total := bullish + bearish
-	if total == 0 {
-		return signal.Signal{}, false
-	}
+	bull := r.Sentiment.BullishPercent
+	bear := r.Sentiment.BearishPercent
 
 	var dir signal.Direction
-	var dominant int
+	var conf float64
 
-	if bullish >= bearishThreshold && bullish > bearish {
+	switch {
+	case bull >= sentimentThreshold && bull > bear:
 		dir = signal.BUY
-		dominant = bullish
-	} else if bearish >= bearishThreshold && bearish > bullish {
+		conf = bull
+	case bear >= sentimentThreshold && bear > bull:
 		dir = signal.SELL
-		dominant = bearish
-	} else {
+		conf = bear
+	default:
 		return signal.Signal{}, false
 	}
 
-	confidence := math.Min(0.5+float64(dominant)/float64(total)*0.3, 0.80)
 	return signal.Signal{
 		ID:            uuid.New().String(),
 		Source:        signal.SourceSocial,
-		Ticker:        ticker,
+		Ticker:        r.Symbol,
 		Direction:     dir,
-		RawConfidence: confidence,
-		Reasoning:     fmt.Sprintf("StockTwits: %d bullish / %d bearish", bullish, bearish),
-		CreatedAt:     time.Now(),
+		RawConfidence: conf,
+		Reasoning: fmt.Sprintf(
+			"Finnhub sentiment: %.0f%% bullish / %.0f%% bearish (buzz %.2f×)",
+			bull*100, bear*100, r.Buzz.Buzz,
+		),
+		CreatedAt: time.Now(),
 	}, true
 }

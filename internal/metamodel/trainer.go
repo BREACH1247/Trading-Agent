@@ -4,8 +4,8 @@ import (
 	"log"
 	"time"
 
-	"github.com/BREACH1247/ProboAgent/internal/signal"
-	"github.com/BREACH1247/ProboAgent/internal/store"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/store"
 )
 
 // Trainer updates meta-model engine weights every Sunday based on resolved trade accuracy.

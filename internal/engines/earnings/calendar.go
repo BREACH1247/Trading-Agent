@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/BREACH1247/ProboAgent/internal/queue"
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/queue"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 	"github.com/google/uuid"
 )
 

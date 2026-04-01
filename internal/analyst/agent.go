@@ -22,7 +22,7 @@ import (
 	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
-const geminiModel = "gemini-2.5-flash"
+const geminiModel = "gemini-2.0-flash"
 
 const systemPrompt = `You are a professional stock trading analyst with access to market data tools.
 When given a ticker and engine signals, use the tools to gather context, then give your final recommendation.

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
 func TestPreEarningsSignal_ThreeDaysBefore(t *testing.T) {

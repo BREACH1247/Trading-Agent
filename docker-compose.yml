@@ -1,0 +1,14 @@
+services:
+  agent:
+    build: .
+    env_file: .env
+    environment:
+      # Override Ollama host so the container can reach the host machine.
+      # On Mac/Windows Docker Desktop this is automatic; extra_hosts handles Linux.
+      - OLLAMA_HOST=http://host.docker.internal:11434
+      - DB_PATH=/app/data/alpaca.db
+    volumes:
+      - ./data:/app/data   # SQLite DB persists across restarts
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Linux: map host-gateway → host.docker.internal
+    restart: unless-stopped

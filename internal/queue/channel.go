@@ -3,7 +3,7 @@ package queue
 import (
 	"fmt"
 
-	"github.com/BREACH1247/ProboAgent/internal/signal"
+	"github.com/BREACH1247/AlpacaAgent/internal/signal"
 )
 
 type ChannelQueue struct {
@@ -19,6 +19,11 @@ func NewChannelQueue(buf int) *ChannelQueue {
 }
 
 func (q *ChannelQueue) Publish(sig signal.Signal) error {
+	select {
+	case <-q.closed:
+		return fmt.Errorf("queue closed")
+	default:
+	}
 	select {
 	case q.ch <- sig:
 		return nil
